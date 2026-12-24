@@ -3,6 +3,8 @@
   "locale": "tr-TR",
   "purpose": "Turkish UI and technical descriptions; original HMI labels remain visible separately.",
   "messages": {
+    "Сценарии": "Senaryolar",
+    "Маркировка и упаковка": "Markalama ve paketleme",
     " · ПЛК: {0}": "· PLC: {0}",
     " · воздух выключен": "· hava kapalı",
     "0 — прямая плёнка · плюс — провисание": "0 — düz film · pozitif — gevşek",

@@ -1,4 +1,4 @@
-/* Guris SCADA 0.1.33. The PLC is the only source of displayed setting values. */
+/* Guris SCADA 0.1.34. The PLC is the only source of displayed setting values. */
 (async () => {
   'use strict';
 
@@ -140,8 +140,9 @@
     ballerina: t("Баллерины"),
     options: t("Опции")
   };
+  let workflows = null;
   let mechanisms = null;
-  const menuSlots = {edge:[1,1],temperature:[1,2],glue:[1,3],longitudinal:[2,2],eject:[3,1],liner:[3,2],takeoff:[3,4],unwinder:[5,4],knife:[2,3],tension:[4,2],scada:[4,5],options:[5,5]};
+  const menuSlots = {edge:[1,1],temperature:[1,2],glue:[1,3],longitudinal:[2,2],eject:[3,1],liner:[3,2],takeoff:[3,4],unwinder:[5,4],knife:[2,3],tension:[4,2],workflows:[3,5],scada:[4,5],options:[5,5]};
   function layoutMenu() {
     const grid=$('.sc-node-grid'),footer=$('.sc-node-menu-footer');
     if(footer){grid.append(...footer.children);footer.remove();}
@@ -337,7 +338,7 @@
   function setPage(next) {
     stopHeld();
     if(Object.hasOwn(menuSlots,next)&&!['scada','options'].includes(next)&&menuPresence(next)===0)return;
-    if (!['home', 'belt', 'menu', 'scada', 'clock', 'about', 'alarms', 'io', 'manuals', 'production', 'jobs'].includes(next) && !nodeTitles[next] || ['scada','options','functionality','performance','engineering'].includes(next) && !isEngineer()) return;
+    if (!['home', 'belt', 'menu', 'workflows', 'cdek', 'scada', 'clock', 'about', 'alarms', 'io', 'manuals', 'production', 'jobs'].includes(next) && !nodeTitles[next] || ['scada','options','functionality','performance','engineering'].includes(next) && !isEngineer()) return;
     page = next;
     refreshOperatorScope();
     if(page==='scada')refreshThemePackages();
@@ -346,11 +347,12 @@
     $$('[data-page-content]').forEach(e => e.hidden = e.dataset.pageContent !== content);
     $$('[data-node-icon]').forEach(e => e.hidden = content !== 'settings' || e.dataset.nodeIcon !== page);
     $$('[data-home-only]').forEach(e => e.hidden = page !== 'home');
-    $$('[data-page]').forEach(e => e.dataset.page === page || e.classList.contains('sc-nav-button') && e.dataset.page === 'menu' && (Boolean(nodeTitles[page]) && !['actuators','photomark'].includes(page) || page === 'scada') ? e.setAttribute('aria-current', 'page') : e.removeAttribute('aria-current'));
+    $$('[data-page]').forEach(e => e.dataset.page === page || e.classList.contains('sc-nav-button') && e.dataset.page === 'menu' && (Boolean(nodeTitles[page]) && !['actuators','photomark'].includes(page) || ['scada','workflows','cdek'].includes(page)) ? e.setAttribute('aria-current', 'page') : e.removeAttribute('aria-current'));
     $('[data-page-title]').textContent = nodeTitles[page] || {
       home: t("Главная"),
       belt: t("Лента"),
       menu: t("Меню"),
+      workflows: t("Сценарии"), cdek: "CDEK - Code128",
       scada: t("Опции SCADA"),
       clock: t("Часы"),
       about: t("О программе SCADA"),
@@ -366,6 +368,7 @@
     ioMonitor?.setActive(page === 'io');
     manualBrowser?.setActive(page === 'manuals');
     productionBrowser?.setPage(page);
+    workflows?.show(page);
     knifeBrowser?.setPage(page);
     functionalityBrowser?.setPage(page);
     performanceBrowser?.setPage(page);
@@ -1065,8 +1068,8 @@
       e.querySelector('.sc-option-state').textContent = on ? t("ВКЛ") : t("ВЫКЛ");
       e.disabled = !engineer || optionBusy;
     });
-    $('[data-system-summary]').textContent = t("SCADA {0} · локальный режим", [state.version || '0.1.33']);
-    $('[data-about-version]').textContent=state.version||'0.1.33';
+    $('[data-system-summary]').textContent = t("SCADA {0} · локальный режим", [state.version || '0.1.34']);
+    $('[data-about-version]').textContent=state.version||'0.1.34';
     $('[data-exit]').hidden=state.options?.exitButton===false;
     $$('[data-exit]').forEach(b=>b.disabled=exitRequested);
     const font=['system','tahoma','arial','verdana'].includes(state.options?.font)?state.options.font:'system';
@@ -1842,6 +1845,7 @@
   functionalityBrowser = window.SCADA_FUNCTIONALITY?.create(root,{api,t,I18n,getState:()=>state,display,editable,requestWrite,navigate:setPage,openNumber});
   performanceBrowser = window.SCADA_FUNCTIONALITY?.create(root,{t,I18n,getState:()=>state,display,editable,requestWrite,navigate:setPage,openNumber,pageKey:'performance',catalogURL:'/performance.json',titleText:'Производительность'});
   engineeringBrowser = window.SCADA_FUNCTIONALITY?.create(root,{api,t,I18n,getState:()=>state,display,editable,requestWrite,requestCommand:key=>runCommand(key),navigate:setPage,openNumber,pageKey:'engineering',catalogURL:'/engineering.json',titleText:'Инженерные параметры'});
+  workflows=window.SCADA_WORKFLOWS?.create(root,{api,token,isEngineer,t,I18n,toast});
   productionBrowser=window.SCADA_PRODUCTION?.create(root,{api,t,I18n,token,navigate:setPage,getState:()=>state,getAlarm:id=>alarmMessages[String(id)]});
   manualBrowser=window.SCADA_MANUALS?.create(root,{api,t,I18n,token});
   ioMonitor=window.SCADA_IO?.create(root,{api,getState:()=>state,isOnline:()=>online,t,I18n});

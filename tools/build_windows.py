@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the production Windows x64 executable using Zig 0.13.0."""
+"""Build the Windows x64 SCADA and its isolated x64/x86 workers using Zig 0.13.0."""
 import argparse
 import importlib.util
 import pathlib
@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import hashlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -31,6 +30,11 @@ def main():
         parser.error('Expected Zig 0.13.0, found ' + version)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    # Keep executable paths relative to the chosen host, including --output builds.
+    workers = [sys.executable, str(ROOT / 'workflows/build.py'), '--output-dir', str(output.parent / 'workflows')]
+    if args.zig:
+        workers.extend(['--zig', args.zig])
+    subprocess.run(workers, check=True)
     build_id = subprocess.check_output([sys.executable, str(ROOT / 'tools/source_id.py')], text=True).strip()
     common = ['cc', '-target', 'x86_64-windows-gnu', '-std=c11', '-O2', '-Wall', '-Wextra', '-DSCADA_BUILD_ID=\"sha256:' + build_id + '\"']
     with tempfile.TemporaryDirectory(prefix='guris-windows-') as temporary:

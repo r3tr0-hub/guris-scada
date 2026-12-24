@@ -56,3 +56,10 @@ Desktop.ini
 
 # Generated exports can contain machine and production data
 /reports/
+
+# Private plant runtime and generated workflow binaries
+/workflows/**/*.exe
+/workflows/**/*.dll
+/workflows/private.json
+*.ciff
+*.sqlite3*

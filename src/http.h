@@ -43,6 +43,7 @@ static int connect_config(Pair *p,int n,char *reason,size_t cap){
  copy_s(reason,cap,en?"Подключаемся к ПЛК…":"Соединение отключено");return 202;
 }
 #include "manuals.h"
+#include "cdek_workflow.h"
 static void http_client(Socket s){
  http_cookie[0]=0;
  static unsigned char buffer[2105345];size_t used=0;char *end=NULL;uint64_t deadline=now_ms()+2000;
@@ -57,6 +58,13 @@ static void http_client(Socket s){
  if(api&&(header_value(headers,"X-SCADA-Token",token,sizeof(token))!=1||strcmp(token,app.token))){http_message(s,403,"Недействительная сессия интерфейса");return;}
  int engineer=request_engineer(headers);
  if(!strcmp(method,"GET")){
+  if(!strcmp(route,"/api/cdek")){wf_get(s);return;}
+  if(!strcmp(route,"/api/cdek/image")||!strcmp(route,"/api/cdek/label")){
+   size_t n;unsigned char *image=read_file(!strcmp(route,"/api/cdek/image")?"local/cdek/preview.bmp":"local/cdek/label.bmp",&n);
+   if(image&&n>54&&image[0]=='B'&&image[1]=='M')http_response(s,200,"image/bmp",image,n);
+   else http_message(s,404,"Нет изображения");
+   free(image);return;
+  }
   if(!strcmp(route,"/api/themes")){char *data=malloc(1048576);if(!data){http_message(s,503,"Недостаточно памяти");return;}Buffer b;binit(&b,data,1048576);theme_packages_json(&b);if(b.failed)http_message(s,503,"Список тем слишком велик");else http_response(s,200,"application/json; charset=utf-8",(unsigned char*)data,b.used);free(data);return;}
   if(!strcmp(route,"/api/diagnostics/status")||!strncmp(route,"/api/diagnostics/chunk?",23)){
    if(!engineer){http_message(s,403,"Требуется вход инженера");return;}
@@ -92,6 +100,8 @@ static void http_client(Socket s){
   else if(!strcmp(route,"/functionality.js")){rel="ui/functionality.js";mime="text/javascript; charset=utf-8";}
   else if(!strcmp(route,"/alarms.json")){rel="ui/alarms.json";mime="application/json; charset=utf-8";}
   else if(!strcmp(route,"/diagnostics.js")){rel="ui/diagnostics.js";mime="text/javascript; charset=utf-8";}
+  else if(!strcmp(route,"/workflows.js")){rel="ui/workflows.js";mime="text/javascript; charset=utf-8";}
+  else if(!strcmp(route,"/workflows.css")){rel="ui/workflows.css";mime="text/css; charset=utf-8";}
   else if(!strcmp(route,"/app.js")){rel="ui/app.js";mime="text/javascript; charset=utf-8";}
   else if(!strcmp(route,"/production.js")){rel="ui/production.js";mime="text/javascript; charset=utf-8";}
   else if(!strcmp(route,"/production.css")){rel="ui/production.css";mime="text/css; charset=utf-8";}
@@ -121,10 +131,11 @@ static void http_client(Socket s){
  }
  if(strcmp(method,"POST")||!api){http_message(s,403,"Метод не разрешён");return;}
  if(header_value(headers,"Transfer-Encoding",transfer,sizeof(transfer))!=0||header_value(headers,"Content-Length",cl,sizeof(cl))!=1){http_message(s,400,"Нужна явная длина JSON-запроса");return;}
- double length_d;if(!number_parse(cl,&length_d)||length_d<(!strncmp(route,"/api/production/save-chunk?",27)?1:2)||length_d>((!strcmp(route,"/api/production/save")||!strncmp(route,"/api/production/save-chunk?",27))?2097152:!strcmp(route,"/api/production/import")?131072:2048)||floor(length_d)!=length_d){http_message(s,400,"Некорректная длина запроса");return;}size_t length=(size_t)length_d;
+ double length_d;if(!number_parse(cl,&length_d)||length_d<(!strncmp(route,"/api/production/save-chunk?",27)?1:2)||length_d>((!strcmp(route,"/api/production/save")||!strncmp(route,"/api/production/save-chunk?",27))?2097152:!strcmp(route,"/api/production/import")?131072:!strcmp(route,"/api/cdek")?8192:2048)||floor(length_d)!=length_d){http_message(s,400,"Некорректная длина запроса");return;}size_t length=(size_t)length_d;
  if(header_length+length>=sizeof(buffer)){http_message(s,400,"Запрос слишком большой");return;}
  while(used<header_length+length){if(now_ms()>=deadline||wait_io(s,0,300)<=0){if(now_ms()>=deadline)return;continue;}int n=recv(s,(char*)buffer+used,(int)(header_length+length-used),0);if(n<=0)return;used+=(size_t)n;}buffer[header_length+length]=0;
  if(memchr(buffer+header_length,0,length)){http_message(s,400,"Нулевые байты в JSON не разрешены");return;}
+ if(!strcmp(route,"/api/cdek")){wf_post(s,(char*)buffer+header_length,engineer);return;}
  if(!strcmp(route,"/api/production/import")){char reason[300];int status=production_import((char*)buffer+header_length,engineer,reason,sizeof(reason));http_message(s,status,reason);return;}
  if(!strncmp(route,"/api/production/save-chunk?",27)){saved_upload_chunk(s,route,(char*)buffer+header_length,length,engineer);return;}
  if(!strcmp(route,"/api/production/save")){saved_production_http(s,(char*)buffer+header_length,engineer);return;}

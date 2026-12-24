@@ -1,0 +1,5 @@
+*.exe
+*.dll
+*.pdb
+*.obj
+__pycache__/

@@ -3,8 +3,11 @@
 import hashlib,pathlib
 root=pathlib.Path(__file__).resolve().parents[1]
 h=hashlib.sha256()
-for name in ['src','ui','vendor','reference']:
+for name in ['src','ui','vendor','reference','workflows']:
  for path in sorted((root/name).rglob('*')):
+  # The worker directories also contain local EXEs, DLLs and deployment assets.
+  if name == 'workflows' and path.suffix.lower() not in {'.c','.h','.py'}:
+   continue
   if path.is_file():
    raw=path.read_bytes()
    try:

@@ -19,7 +19,14 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def validate_exe(path):
+WORKERS = {
+    'workflows/usb/Export.exe': (0x8664, 0x20b, 3),
+    'workflows/labels/Label.exe': (0x8664, 0x20b, 3),
+    'workflows/videojet/Videojet.exe': (0x14c, 0x10b, 3),
+}
+
+
+def validate_exe(path, expected=(0x8664, 0x20b, 2)):
     data = path.read_bytes()
     if len(data) < 256 or data[:2] != b'MZ':
         raise ValueError('Executable has no valid MZ header')
@@ -29,8 +36,27 @@ def validate_exe(path):
     machine = struct.unpack_from('<H', data, pe + 4)[0]
     magic = struct.unpack_from('<H', data, pe + 24)[0]
     subsystem = struct.unpack_from('<H', data, pe + 24 + 68)[0]
-    if (machine, magic, subsystem) != (0x8664, 0x20b, 2):
-        raise ValueError('Expected PE32+ AMD64 Windows GUI executable')
+    if (machine, magic, subsystem) != expected:
+        raise ValueError('Unexpected PE architecture or subsystem: ' + str(path))
+
+
+def stage_workers(exe, stage):
+    """Ship only the explicit executable allowlist from the selected build."""
+    root = exe.resolve().parent
+    found = [name for name in WORKERS if (root / name).is_file()]
+    if not found:  # Existing host-only builds have no workflows tree.
+        return []
+    if len(found) != len(WORKERS):
+        raise ValueError('Incomplete workflow build. Rebuild all workers before packaging.')
+    result = []
+    for name in found:
+        source = root / name
+        validate_exe(source, WORKERS[name])
+        target = stage / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        result.append(target)
+    return result
 
 
 def read_connection(path):
@@ -129,7 +155,8 @@ def main():
         shutil.copy2(ROOT / 'connection.example.json', stage / 'connection.example.json')
         if config_raw is not None:
             (stage / 'connection.json').write_bytes(config_raw)
-        mandatory = [stage / 'GurisSCADA_0_1.exe'] + sorted(p for p in (stage / 'ui').rglob('*') if p.is_file())
+        workers = stage_workers(args.exe, stage)
+        mandatory = [stage / 'GurisSCADA_0_1.exe', *workers] + sorted(p for p in (stage / 'ui').rglob('*') if p.is_file())
         hashes = {p.relative_to(stage).as_posix(): sha256(p) for p in mandatory}
         diagnostics = (ROOT / 'Check_SCADA.ps1').read_text(encoding='utf-8-sig')
         table = '    $expectedFiles = @{\n' + ''.join(
@@ -165,6 +192,11 @@ def main():
             'Примеры мануалов Update лежат отдельно в manual-examples; рабочие manuals не заменяются.\n'
             'Перед обновлением полностью завершите прежнюю SCADA. Перенесите весь local и собственные manuals до запуска.\n'
         )
+        if workers:
+            readme += (
+                '\nДля модуля Videojet нужна поддерживаемая локальная ZBC2.dll x86 в workflows/videojet. '
+                'Проверка без соединения с принтером выполняется командой `workflows\\videojet\\Videojet.exe verify`.\n'
+            )
         (stage / 'README_RU.md').write_text(readme, encoding='utf-8')
         manifest = {'version': version, 'target': 'windows-x86_64', 'git_commit': commit,
                     'source_build': source_id, 'package_schema_version': 2, 'package_kind': mode,

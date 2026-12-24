@@ -2,6 +2,8 @@
   "schema": 1,
   "locale": "en-GB",
   "messages": {
+    "Сценарии": "Workflows",
+    "Маркировка и упаковка": "Marking and packing",
     " · ПЛК: {0}": " · PLC: {0}",
     " · воздух выключен": " · air off",
     "0 — прямая плёнка · плюс — провисание": "0 — straight film · positive — slack",
