@@ -76,7 +76,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
                 `<div class="wf-serial">${esc(v?.job||'—')}</div>`+
                 (v?note(`Продукт ${v.product??'—'}  ·  Поставщик ${v.supplier??'—'}  ·  DataFile ${v.dataCount??'—'}`,v.ready?'good':'warn')+
                 note(v.fault||`Счётчик партии ${v.batch??'—'} · Снимок при последнем чтении`)+estimate:note('Для работающего задания достаточно чтения.'))+
-                (v&&data.bmp?'<img alt="Предпросмотр Videojet" data-pic="image">':'<div class="wf-placeholder">BMP · Videojet</div>')));
+                (v&&data.bmp?preview('image','Предпросмотр Videojet'):'<div class="wf-placeholder">BMP · Videojet</div>')));
     }
     function boxPage(l,a,q){
         const b=data.boxes.find(x=>x.job===a?.id);
@@ -107,7 +107,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             row(inp('date','Дата',q.date||date()),inp('shift','Смена',q.shift))+
             btn('save','Сохранить для А'+fmt,'wf-primary',data.armed)),
             wrap('Этикетка 75 × 120 мм',
-            (data.labelbmp?'<img alt="Макет этикетки" data-pic="label">':'<div class="wf-placeholder">TSC TE200</div>')+
+            (data.labelbmp?preview('label','Макет этикетки'):'<div class="wf-placeholder">TSC TE200</div>')+
             note('Поперёк рулона 75 мм. Поправка вычитается из позиции принтера. Партия печатается только на этикетке.')+
             (a?inp('serial','Первый номер для просмотра',pad(a.first),'maxlength="16"')+btn('label','Предпросмотр без печати','',data.armed):btn('sample','Образец без выдачи номеров'))));
     }
@@ -139,16 +139,37 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
           <div class="wf-content">${[jobPage,videoPage,boxPage,labelPage,history,admin][tab](l,a,q)}</div>
           <div class="wf-result" aria-live="polite"></div><dialog></dialog>`;
         el('.wf-content').scrollTop=top;
-        for(const img of page.querySelectorAll('[data-pic]'))loadImg(img);
+        for(const canvas of page.querySelectorAll('canvas[data-pic]'))loadPreview(canvas);
         notify(data.message||'КП4 · CDEK',!data.ok);
     }
-    async function loadImg(img){
+    // Keep image URLs and interactive image targets out of the kiosk DOM.
+    function preview(kind,title){
+        return `<div class="wf-preview" draggable="false"><canvas data-pic="${kind}" role="img" aria-label="${esc(title)}" draggable="false"></canvas></div>`;
+    }
+    for(const type of ['contextmenu','dragstart','selectstart']){
+        page.addEventListener(type,e=>{
+            if(e.target.closest?.('.wf-preview'))e.preventDefault();
+        });
+    }
+    async function loadPreview(canvas){
+        let bitmap;
         try {
-            const r=await fetch('/api/cdek/'+img.dataset.pic,{headers:{'X-SCADA-Token':token},cache:'no-store'});
+            const r=await fetch('/api/cdek/'+canvas.dataset.pic,{headers:{'X-SCADA-Token':token},cache:'no-store'});
             if(!r.ok)throw Error();
             const file=await r.blob();
-            const reader=new FileReader();reader.onload=()=>{if(img.isConnected)img.src=reader.result;};reader.readAsDataURL(file);
-        }catch{img.alt='Изображение недоступно';}
+            if(!canvas.isConnected)return;
+            bitmap=await createImageBitmap(file);
+            if(!canvas.isConnected)return;
+            canvas.width=bitmap.width;
+            canvas.height=bitmap.height;
+            canvas.getContext('2d').drawImage(bitmap,0,0);
+        }catch{
+            if(canvas.isConnected){
+                const panel=canvas.parentElement;
+                panel.className='wf-placeholder';
+                panel.textContent='Изображение недоступно';
+            }
+        }finally{bitmap?.close();}
     }
     function notify(s,error){
         const label=el('.wf-result');if(!label)return;label.textContent=s;label.classList.toggle('warn',!!error);
