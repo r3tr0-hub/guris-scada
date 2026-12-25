@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build a separate, non-production 10-print CIFF from the approved original.
+"""Verify the reviewed CLARiSOFT export and stage it byte-for-byte for the trial.
 
-No device I/O. The allocation of 10 is also required at job selection.
-Usage: python tools/make_cdek_test_job.py path/to/CDEK_code128.ciff [--out-dir DIR]
+No device I/O. The test prefix, initial value and print limit are set at selection.
+Usage: python tools/make_cdek_test_job.py path/to/CDEK_code128_AUTO.ciff [--out-dir DIR]
 """
 import argparse
 import codecs
@@ -10,11 +10,14 @@ import hashlib
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-BASE_SHA256 = "aadbaca2eaa6c57abc0286dc2bdb2f7ee87cfde4de2c46b640fb654f3cdfbe41"
+AUTO_SHA256 = "027868bb6dd109667f8e9ca13d1ed69ac8aee3739f8f57ded469d6e14b6887c9"
 NAME = "CDEK_code128_AUTO.ciff"
-FIRST = "000000001"
-LAST = "000000010"
 PROFILE = "DataFlex 6330(53mm) - Intermittent"
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
 
 
 def verify_layout(root):
@@ -30,6 +33,12 @@ def verify_layout(root):
         check(0 < size <= limit and limit * 12 <= dots * 100,
               f"Image{k} {size} exceeds the 6330 canvas")
     for field in image.findall("Field"):
+        # CLARiSOFT keeps the five non-printed sources beside the visible canvas.
+        source = field.get("Name") in ("1", "2", "3", "4", "5")
+        check((field.findtext("Displayed", "1") == "0") == source,
+              "Unexpected visibility of " + field.get("Name", "?"))
+        if source:
+            continue
         x, y, w, h = (int(field.findtext(k)) for k in ("X", "Y", "W", "H"))
         rotation = field.findtext("Orientation", "0")
         check(rotation in ("0", "90"), "Unexpected field rotation")
@@ -39,36 +48,35 @@ def verify_layout(root):
               "Field outside the canvas: " + field.get("Name", "?"))
 
 
-def check(ok, reason):
-    if not ok:
-        raise ValueError(reason)
-
-
-def validate(raw):
-    """Check both visible fields, their linked sources and the bounded local counter."""
-    check(raw.startswith(codecs.BOM_UTF16_LE), "CIFF must be UTF-16LE with BOM")
-    root = ET.fromstring(raw)
-    check(root.tag == "ImageDesign" and root.get("Version") == "23", "Unexpected CIFF version")
-    verify_layout(root)
+def verify_fields(root):
     fields = {f.get("Name"): f for f in root.findall("SubImage/Field")}
     check(len(fields) == len(root.findall("SubImage/Field")), "Ambiguous field names")
+    check({"1", "2", "3", "4", "5", "Field01", "Field02"} <= fields.keys(), "Missing field")
     check(root.find(".//Encryption") is None, "External data source")
     check(fields["Field01"].find("Barcode/Code128") is not None, "Missing Code 128")
     check(fields["Field02"].findtext("FldType") == "MergeField", "Missing plaintext")
-    obj = fields["5"].find("Data/Object")
-    check(fields["5"].findtext("FldType") == "CounterText" and
-          obj.findtext("DataType") == "4", "Wrong CIFF counter type")
-    counter = obj.find("CounterText")
+    for name in ("1", "2", "4"):
+        obj, = fields[name].findall("Data/Object")
+        check(obj.get("Static") == "0" and obj.findtext("VarText/Prompt"),
+              "Missing job prompt for field " + name)
+    prefix = fields["1"].find("Data/Object")
+    check(prefix.findtext("MaxNoOfChars") == "2" and prefix.find("FixedLen") is not None
+          and prefix.find("VarText/Mask") is None, "Invalid two-character prefix")
+    obj, = fields["5"].findall("Data/Object")
+    check(fields["5"].findtext("FldType") == "CounterText" and obj.get("Static") == "0"
+          and obj.findtext("DataType") == "4", "Wrong CIFF counter type")
+    counter, = obj.findall("CounterText")
     check(counter.find("ParentCounter") is None and len(counter.findall("SubCnt")) == 1
           and counter.find("SubCnt").attrib == {"Significance": "0"}, "Counter must be local")
-    for path, want in (("Rollover", "0"), ("ResetOnSel", "ResetToStartVal"),
-                       ("PrnPerCnt", "1"), ("SubCnt/StepSize", "1"), ("SubCnt/NoOfChars", "9"),
-                       ("SubCnt/StartVal", FIRST), ("SubCnt/EndVal", LAST),
-                       ("SubCnt/CurrVal", FIRST)):
+    check(counter.findtext("SubCnt/Prompt"), "Missing counter prompt")
+    for path, want in (("Rollover", "0"), ("ResetOnSel", "PromptForValue"),
+                       ("SubCnt/NoOfChars", "9"),
+                       ("SubCnt/StartVal", "000000000"), ("SubCnt/EndVal", "999999999")):
         check(counter.findtext(path) == want, "Unexpected " + path)
-    for name in ("2", "4"):
-        check(fields[name].find("Data/Object/VarText/Prompt") is not None, "Missing job prompt")
-    defaults = ["[T", "00", "]", "16", FIRST]
+    # CLARiSOFT omits unit step/repeat defaults. Rollover must be explicitly off.
+    check(counter.findtext("PrnPerCnt", "1") == counter.findtext("SubCnt/StepSize", "1") == "1",
+          "Expected one increment per print")
+    defaults = ["[P", "00", "]", "16", "000000000"]
     for i, value in enumerate(defaults, 1):
         field = fields[str(i)]
         check(field.findtext("Data/Object/Default") == field.findtext("CalcData") == value,
@@ -76,39 +84,21 @@ def validate(raw):
     for name in ("Field01", "Field02"):
         field = fields[name]
         objects = field.findall("Data/Object")
-        check([o.find("SrcField").get("SrcFieldName") for o in objects] == list("12345"),
+        check(all(len(o.findall("SrcField")) == 1 for o in objects) and
+              [o.find("SrcField").get("SrcFieldName") for o in objects] == list("12345"),
               "Unexpected field bindings")
         check([o.findtext("Default") for o in objects] == defaults and
               field.findtext("CalcData") == "".join(defaults), "Inconsistent output cache")
 
 
-def build(source):
-    check(hashlib.sha256(source).hexdigest() == BASE_SHA256,
-          "The source CIFF does not match the reviewed original")
-    snapshot = ET.fromstring(source).findtext("SubImage/Field[@Name='5']/CalcData")
-    # The saved 23-character caption extended to 458 + 7942 = 8400.
-    # For the 16-character trial bound the caption by the existing barcode's
-    # far edge (492 + 6666). Neither its font nor the barcode has to be scaled.
-    text = source[len(codecs.BOM_UTF16_LE):].decode("utf-16le")
-    for old, new, n in (
-        ("<ImageHeight>8400</ImageHeight>", "<ImageHeight>7158</ImageHeight>", 1),
-        ("<Y>458</Y><W>7942</W>", "<Y>458</Y><W>6700</W>", 1),
-        ("<![CDATA[[P", "<![CDATA[[T", 6),
-        (snapshot, FIRST, 5),
-        ("<Encryption>CLARiTY.Encryption.DataFile</Encryption>", "", 1),
-        ("<Default><![CDATA[000000000]]></Default>", f"<Default><![CDATA[{FIRST}]]></Default>", 1),
-        ("<CounterText><Rollover>0</Rollover>",
-         "<CounterText><ResetOnSel>ResetToStartVal</ResetOnSel>"
-         "<Rollover>0</Rollover><PrnPerCnt>1</PrnPerCnt>", 1),
-        ("<EndVal><![CDATA[999999999]]></EndVal>",
-         f"<StartVal><![CDATA[{FIRST}]]></StartVal><EndVal><![CDATA[{LAST}]]></EndVal>"
-         f"<StepSize>1</StepSize><CurrVal><![CDATA[{FIRST}]]></CurrVal>", 1),
-    ):
-        check(text.count(old) == n, "Unexpected number of CIFF substitutions")
-        text = text.replace(old, new)
-    result = codecs.BOM_UTF16_LE + text.encode("utf-16le")
-    validate(result)
-    return result
+def validate(raw):
+    """Accept only the exact export used by the bundled Videojet bridge."""
+    check(hashlib.sha256(raw).hexdigest() == AUTO_SHA256, "Unrecognized CLARiSOFT export")
+    check(raw.startswith(codecs.BOM_UTF16_LE), "CIFF must be UTF-16LE with BOM")
+    root = ET.fromstring(raw)
+    check(root.tag == "ImageDesign" and root.get("Version") == "23", "Unexpected CIFF version")
+    verify_layout(root)
+    verify_fields(root)
 
 
 def main():
@@ -118,7 +108,8 @@ def main():
     args = parser.parse_args()
     output = (args.out_dir or args.original.parent) / NAME
     try:
-        job = build(args.original.read_bytes())
+        job = args.original.read_bytes()
+        validate(job)
         output.parent.mkdir(parents=True, exist_ok=True)
         if output.exists():
             check(output.read_bytes() == job, "Refusing to overwrite an existing different job")

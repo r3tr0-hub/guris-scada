@@ -4,13 +4,13 @@
    to formats, no USB export, no spooler and no PLC writes. The worker is
    the sole writer. Commit uncertainty *before* each external side effect. */
 typedef struct {
-    int id,format;
+    int id,format,first;
     char ip[16],state[24],selected[96];
 } WfTrial;
 
 static int wf_trial_get(WfTrial *t){
-    *t=(WfTrial){.state="idle"};
-    sqlite3_stmt *s=cdl_stmt(&wf.l,"SELECT id,format,ip,state,selected FROM wf_trials WHERE closed IS NULL");
+    *t=(WfTrial){.state="idle",.first=WF_TEST_FIRST};
+    sqlite3_stmt *s=cdl_stmt(&wf.l,"SELECT id,format,ip,state,selected,start_serial FROM wf_trials WHERE closed IS NULL");
     if(!s)return wf_error(wf.l.error);
     int rc=sqlite3_step(s),ok=rc==SQLITE_DONE;
     if(rc==SQLITE_ROW){
@@ -19,6 +19,7 @@ static int wf_trial_get(WfTrial *t){
         copy_s(t->ip,sizeof(t->ip),cdl_text(s,2));
         copy_s(t->state,sizeof(t->state),cdl_text(s,3));
         copy_s(t->selected,sizeof(t->selected),cdl_text(s,4));
+        t->first=sqlite3_column_int(s,5);
         ok=t->id>0&&t->format>=1&&t->format<=5&&wf_ip(t->ip)&&sqlite3_step(s)==SQLITE_DONE;
     }
     sqlite3_finalize(s);
@@ -27,15 +28,18 @@ static int wf_trial_get(WfTrial *t){
 static void wf_trial_json(Buffer *b){
     WfTrial t;
     if(!wf_trial_get(&t)){b->failed=1;return;}
-    bf(b,"{\"id\":%d,\"format\":%d,\"job\":\"" WF_TEST_JOB "\",\"state\":",t.id,t.format);
+    bf(b,"{\"id\":%d,\"format\":%d,\"first\":%d,\"job\":\"" WF_TEST_JOB "\",\"state\":",t.id,t.format,t.first);
     bj(b,t.state);bf(b,",\"ip\":");bj(b,t.ip);bf(b,",\"selectedAt\":");bj(b,t.selected);bf(b,"}");
 }
 static void wf_forget_video(void){
     wf.vjson[0]=0;wf.bmp=0;wf.format=0;wf.observedAt=0;
 }
 static int wf_trial_confirmed(const char *raw,int f,char *selected,int cap){
-    char job[100];
+    char job[100],counter[10],expected[10];
+    snprintf(expected,sizeof expected,"%09d",WF_TEST_FIRST);
     return wf_json_num(raw,"$.fileVerified")==1&&wf_json_num(raw,"$.fieldsSent")==1&&
+        wf_json_num(raw,"$.testPrefix")==1&&wf_json_val(raw,"$.counterText",counter,sizeof(counter))&&
+        !strcmp(counter,expected)&&
         wf_json_num(raw,"$.testVerified")==1&&wf_json_num(raw,"$.remaining")==10&&
         wf_json_num(raw,"$.supplier")==16&&wf_json_num(raw,"$.product")==10+f&&
         wf_json_val(raw,"$.job",job,sizeof(job))&&!strcmp(job,WF_TEST_JOB)&&
@@ -58,6 +62,8 @@ static int wf_trial_action(WfTrial t,const char *action,Pair *p,int n,int engine
     WfProfile v={0};v.label.format=f;
     copy_s(v.ip,sizeof(v.ip),ip);copy_s(v.job,sizeof(v.job),WF_TEST_JOB);
     if(status||preview)return video(status?"status":"preview",&v);
+    if(selecting&&t.first!=WF_TEST_FIRST)
+        return wf_error("Проба из предыдущей версии. Сверьте панель и закройте запись без активации.");
     if(cdl_number(pair_get(p,n,"confirmed"))!=1)return wf_error("Подтвердите действие.");
     if((upload&&t.id)||(selecting&&(!t.id||strcmp(t.state,"uploaded")))||(finish&&!t.id))
         return wf_error("Команда недоступна на этом шаге. Проверьте панель Videojet.");
@@ -76,7 +82,7 @@ static int wf_trial_action(WfTrial t,const char *action,Pair *p,int n,int engine
     }
     wf_forget_video();
     if(upload){
-        if(!cdl_exec(&wf.l,"INSERT INTO wf_trials(format,ip,opened,state) VALUES(%d,%Q,%Q,'upload_unknown')",f,ip,stamp))
+        if(!cdl_exec(&wf.l,"INSERT INTO wf_trials(format,ip,opened,state,start_serial) VALUES(%d,%Q,%Q,'upload_unknown',%d)",f,ip,stamp,WF_TEST_FIRST))
             return wf_error(wf.l.error);
         t.id=(int)sqlite3_last_insert_rowid(wf.l.db);
     }else if(!cdl_exec(&wf.l,"UPDATE wf_trials SET state='unknown' WHERE id=%d AND state='uploaded' AND closed IS NULL",t.id)
@@ -91,7 +97,7 @@ static int wf_trial_action(WfTrial t,const char *action,Pair *p,int n,int engine
         return wf_error(wf.l.error);
     copy_s(wf.message,sizeof(wf.message),upload?
         "Файл на принтере проверен. Проверьте очередь перед активацией.":
-        "Videojet подтвердил задание и лимит 10. До подачи проверьте первый код на панели.");
+        "Videojet подтвердил [T, начальный номер и лимит 10. До подачи сверьте код на панели.");
     return 1;
 }
 #endif

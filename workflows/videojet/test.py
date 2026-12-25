@@ -5,7 +5,9 @@ import hashlib
 import json
 import runpy
 import subprocess
+import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 
 BASE=Path(__file__).resolve().parent
@@ -36,6 +38,61 @@ def replay(exe, archive, tmp):
     print("PASS",archive.name,"product",fields[0],"supplier",fields[1],
           "DataFile",count,"batch",counts[0]["batch_count"])
 
+def check_template(path, tmp):
+    script=BASE.parents[1]/"tools"/"make_cdek_test_job.py"
+    validator=runpy.run_path(str(script))
+    raw=path.read_bytes()
+    validator["validate"](raw)
+    assert ('#define VJ_AUTO_HASH "'+validator["AUTO_SHA256"]+'"') in (BASE/"auto_job.h").read_text()
+    # Test the CLI on a private copy. The incoming file may have a suffix
+    # added by the file transfer service, the staged file must not.
+    source=tmp/"copy (1).ciff"
+    target=tmp/"jobs"/validator["NAME"]
+    source.write_bytes(raw)
+    command=(sys.executable,str(script),str(source),"--out-dir",str(target.parent))
+    run(*command)
+    assert target.read_bytes()==raw
+    target.write_bytes(b"existing")
+    assert subprocess.run(command, capture_output=True).returncode!=0
+    assert target.read_bytes()==b"existing"
+    source.write_bytes(raw+b" ")
+    target.unlink()
+    assert subprocess.run(command, capture_output=True).returncode!=0 and not target.exists()
+
+    # Check layout and binding regressions separately from the digest guard.
+    for node,key,bad,reason in (
+        ("SubImage/SubHeader/ImageHeight",None,"8400","ImageHeight"),
+        ("SubImage/Field[@Name='Field02']/W",None,"7942","Field02"),
+        ("SubImage/Field[@Name='1']/Displayed",None,"1","visibility"),
+        ("SubImage/Field[@Name='1']/Data/Object","Static","1","prompt"),
+        ("SubImage/Field[@Name='1']/Data/Object/MaxNoOfChars",None,"1","prefix"),
+        ("SubImage/Field[@Name='Field01']//SrcField","SrcFieldName","2","bindings"),
+        ("SubImage/Field[@Name='Field02']//SrcField","SrcFieldName","2","bindings"),
+        (".//CounterText/Rollover",None,"1","Rollover"),
+        (".//CounterText/Rollover",None,None,"Rollover"),
+        (".//CounterText/ResetOnSel",None,"ResetToStartVal","ResetOnSel"),
+        (".//CounterText/SubCnt","Global","14","local"),
+        (".//CounterText/SubCnt/NoOfChars",None,"8","NoOfChars"),
+        (".//CounterText/SubCnt/EndVal",None,"000000010","EndVal"),
+    ):
+        root=ET.fromstring(raw)
+        element=root.find(node)
+        assert element is not None
+        if bad is None:
+            root.find(".//CounterText").remove(element)
+        elif key:
+            element.set(key,bad)
+        else:
+            element.text=bad
+        try:
+            validator["verify_layout"](root)
+            validator["verify_fields"](root)
+        except ValueError as exc:
+            assert reason in str(exc),str(exc)
+        else:
+            raise AssertionError("Invalid trial accepted: "+node)
+    print("PASS exact CLARiSOFT copy, no overwrite, canvas, links, rollover off and prompted counter")
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc",default="cc")
@@ -51,30 +108,11 @@ def main():
         print("PASS USB and ten-print test, guards, allocation progress and field XML")
         for archive in args.archives:
             replay(exe,archive,tmp)
+        if args.auto_job:
+            check_template(args.auto_job,tmp)
     if args.dll:
         sha=hashlib.sha256(args.dll.read_bytes()).hexdigest()
         assert ('#define VJ_HASH "'+sha+'"') in (BASE/"model.h").read_text()
         print("PASS supported ZBC2.dll checksum")
-    if args.auto_job:
-        validator=runpy.run_path(str(BASE.parents[1]/"tools"/"make_cdek_test_job.py"))
-        raw=args.auto_job.read_bytes()
-        validator["validate"](raw)
-        # Regression: a 90 degree caption can extend beyond the bottom of the
-        # frame even when its height in the XML is much smaller than the limit.
-        for key,good,bad in (("ImageHeight","7158","8400"), ("W","6700","7942")):
-            def attr(value):
-                return f"<{key}>{value}</{key}>".encode("utf-16le")
-            assert raw.count(attr(good))==1
-            try:
-                validator["validate"](raw.replace(attr(good),attr(bad)))
-            except ValueError as exc:
-                assert ("ImageHeight" if key=="ImageHeight" else "Field02") in str(exc)
-            else:
-                raise AssertionError("Oversized test design accepted")
-        sha=hashlib.sha256(raw).hexdigest()
-        assert args.auto_job.name=="CDEK_code128_AUTO.ciff"
-        assert ('#define VJ_AUTO_HASH "'+sha+'"') in (BASE/"auto_job.h").read_text()
-        print("PASS pinned CIFF, 6330 canvas, rotated caption and field links")
-
 if __name__=="__main__":
     main()

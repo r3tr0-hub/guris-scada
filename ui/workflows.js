@@ -9,6 +9,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     const btn=(id,label,style='',off=false)=>`<button type="button" class="${style}" data-wf="${id}" ${off?'disabled':''}>${esc(label)}</button>`;
     const inp=(id,title,value='',extra='')=>`<label>${esc(title)}<input name="${id}" value="${esc(value)}" ${extra}></label>`;
     const pick=(id,title,list,selected)=>`<label>${esc(title)}<select name="${id}">${list.map(([k,v])=>`<option value="${esc(k)}" ${String(k)===String(selected)?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`;
+    const trialFirst=12345,trialCode=(f,n)=>`[T1${f}]16${pad(n)}`;
     const fmts=[1,2,3,4,5].map(x=>[x,`А${x}  ·  [P1${x}]`]),tabs=['1. Задание и USB','2. Videojet','4. Упаковка','3. Этикетка','Журнал','База'];
     let testIp='',testView='',active=false,tab=7,fmt=2,data,rev=-1,fetching=false,sending=false,role,wait=false,interval,selectedOp,renderKey='',dialog;
     const name=k=>el(`[name="${k}"]`), val=k=>name(k)?.value.trim()??'';
@@ -155,28 +156,32 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         const idle=t.state==='idle',loaded=t.state==='uploaded',selected=t.state==='selected';
         const uncertain=!idle&&!loaded&&!selected;
         const v=(locked||testView===ip)&&data.videoIp===ip?data.video:null;
-        const valid=selected&&v?.testVerified&&v.job===t.job&&v.selectedAt===t.selectedAt&&
+        const legacy=t.first!==trialFirst;
+        const valid=selected&&!legacy&&v?.testVerified&&v.testPrefix===true&&
+            typeof v.counterText==='string'&&/^\d{9}$/.test(v.counterText)&&
+            +v.counterText>=trialFirst&&+v.counterText<=trialFirst+(v.remaining===0?10:9)&&
+            (v.remaining!==10||v.counterText===pad(trialFirst))&&v.job===t.job&&v.selectedAt===t.selectedAt&&
             v.product===10+fmt&&v.supplier===16&&Number.isInteger(v.remaining)&&v.remaining>=0&&v.remaining<=10;
-        const first='[T1'+fmt+']16'+pad(1),last='[T1'+fmt+']16'+pad(10);
+        const first=trialCode(fmt,t.first),last=trialCode(fmt,t.first+9);
         const codes=`<div class="wf-codes"><span>Первый</span><strong>${first}</strong><span>Десятый</span><strong>${last}</strong></div>`;
-        const title=idle?'Подготовка принтера':loaded?'Активация задания':selected?'Контроль тиража':'Нужна сверка на принтере';
+        const title=legacy?'Проба из прошлой версии':idle?'Подготовка принтера':loaded?'Активация задания':selected?'Контроль тиража':'Нужна сверка на принтере';
         const details=locked?row(`<strong>А${fmt}</strong><span>${esc(t.ip)}</span>`):
             row(pick('format','Формат',fmts.map(([f])=>[f,`А${f} · [T1${f}]`]),fmt),inp('testip','IP Videojet',ip,'inputmode="decimal" maxlength="15"'));
         const tools=row(btn('teststatus',selected?'Считать остаток':'Проверить связь',selected?'wf-primary':'',!role),
             btn('testpreview','Активный оттиск','',!role));
-        const op=idle?btn('testupload','Загрузить тестовый шаблон','wf-primary',!role):
+        const op=legacy?'':idle?btn('testupload','Загрузить тестовый шаблон','wf-primary',!role):
             loaded?btn('testselect','Активировать 10 отпечатков','wf-primary',!role):'';
         const done=locked?btn('testfinish',loaded||t.state==='upload_unknown'?'Закрыть проверку':'Завершить тест','',!role):'';
-        const hint=!role?'Войдите как инженер.':idle?'Остановите КП4. Загрузка сохранит шаблон без запуска печати.':
+        const hint=!role?'Войдите как инженер.':legacy?'Не запускайте КП4. Сверьте задание и очередь на панели. Закройте прошлую пробу.':idle?'Остановите КП4. Загрузка сохранит шаблон без запуска печати.':
             loaded?'На Videojet выделите AUTO без «ОК». Проверьте образец и нажмите «Отмена». При несовместимости закройте проверку.':
             uncertain?'Не отправляйте команду повторно. Проверьте задание и очередь на панели.':
-            !valid?'Сверьте задание и лимит на панели. Считайте остаток перед продолжением.':
+            !valid?'Не запускайте КП4. Сверьте задание, префикс [T, номер и лимит на панели. Считайте остаток.':
             v.remaining===0?'Лимит исчерпан. Остановите КП4 и проверьте десятый пакет.':
-            'Сверьте первый код. Подачу запускают на станке. Остановите КП4 после десятого пакета.';
+            'Сверьте [T и номер на панели. Подачу запускают на станке. После 10 оттисков остановите КП4.';
         return section(wrap(title,details+
             (selected&&valid?`<div class="wf-meter"><strong>Осталось ${v.remaining} из 10</strong> по последнему чтению</div><progress max="10" value="${10-v.remaining}"></progress>`:'')+
-            note(hint,uncertain||selected&&!valid?'warn':'')+(selected?tools+row(done):row(op,done)+tools)),
-            wrap(esc(t.job),codes+note('Образцы с буквой T отложите отдельно. Этикетки коробов отключены.')+
+            note(hint,legacy||uncertain||selected&&!valid?'warn':'')+(selected?tools+row(done):row(op,done)+tools)),
+            wrap(esc(t.job),codes+note(!legacy&&!selected&&!uncertain?'В шаблоне стоит [P. При активации SCADA подставит [T. Вручную AUTO не запускайте.':'Образцы с буквой T отложите отдельно. Этикетки коробов отключены.')+
               (selected||uncertain?note('После перезагрузки Videojet не продолжайте тест. Лимит может сброситься.','warn'):'')+
               (v&&data.format===fmt?'<div class="wf-readback">'+note('На принтере · '+(v.job||'задание не выбрано')+(v.fault?' · '+v.fault:''),v.fault?'warn':'')+
               (!selected&&v.queueEmpty!=null&&v.queueFull!=null?
@@ -316,7 +321,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             testView=ip;
             if(k==='teststatus'||k==='testpreview')return send(k,args);
             if(k==='testupload')return confirmAction('Загрузить тестовый шаблон?',who+'. Остановите машину. Одноимённый неактивный шаблон на принтере будет заменён.',()=>send(k,args),'','Загрузить');
-            if(k==='testselect')return confirmAction('Активировать тестовый тираж?',who+`. От [T1${f}]16000000001 до [T1${f}]16000000010. Печать начнётся по сигналам станка. Дождитесь подтверждения. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. На панели виден образец AUTO без ошибки. Очередь пуста. Образцы пойдут отдельно.','Активировать');
+            if(k==='testselect'&&t.first===trialFirst)return confirmAction('Активировать тестовый тираж?',who+`. От ${trialCode(f,t.first)} до ${trialCode(f,t.first+9)}. До подачи сверьте [T, первый номер и лимит 10. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. На панели виден образец AUTO без ошибки. Очередь пуста. Образцы пойдут отдельно.','Активировать');
             if(k==='testfinish'){
                 const sent=['selected','unknown'].includes(t.state);
                 return confirmAction('Закрыть запись испытания?',who+'. Закрытие записи не останавливает КП4 и не снимает задание на принтере.',

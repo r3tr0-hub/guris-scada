@@ -459,7 +459,8 @@ static bool transfer(const wchar_t *job,bool test,bool sending) {
         fail("Не удалось проверить файл CIFF. Загрузка отменена");
     } else if (test && strcmp(hex,VJ_AUTO_HASH)) {
         fail("Нет совпадения с тестовым шаблоном из комплекта SCADA");
-    } else if (!test && (!strcmp(hex,VJ_AUTO_HASH) || !strcmp(hex,VJ_AUTO_LEGACY_HASH))) {
+    } else if (!test && (!strcmp(hex,VJ_AUTO_HASH) || !strcmp(hex,VJ_AUTO_ROLLOVER_HASH) ||
+                         !strcmp(hex,VJ_AUTO_037_HASH) || !strcmp(hex,VJ_AUTO_LEGACY_HASH))) {
         fail("Тестовый шаблон нельзя загружать как рабочий");
     } else {
         LONG id=0;
@@ -532,16 +533,18 @@ static bool verify_installation(void) {
     BSTR fixture=SysAllocString(
         L"<?xml version=\"1.0\" encoding=\"UTF-16\"?><Params><Col id=\"\"><Col id=\"Imaging\">"
         L"<Str id=\"Job\"><![CDATA[Demo]]></Str><Col id=\"Preview\"><Str id=\"Job\">Wrong</Str></Col>"
-        L"<Col id=\"UserFields\"><Col id=\"2-1\"><Str id=\"Value\"><![CDATA[12]]></Str></Col>"
+        L"<Col id=\"UserFields\"><Col id=\"1-1\"><Str id=\"Value\"><![CDATA[[T]]></Str></Col>"
+        L"<Col id=\"2-1\"><Str id=\"Value\"><![CDATA[12]]></Str></Col>"
         L"<Col id=\"4-1\"><Str id=\"Value\">16</Str></Col><Col id=\"5-1-1\">"
-        L"<Sta id=\"Type\">5</Sta><Str id=\"Value\">000000000</Str></Col></Col>"
+        L"<Sta id=\"Type\">5</Sta><Str id=\"Value\">000012345</Str></Col></Col>"
         L"<Col id=\"CLARiTY Data File\"><Str id=\"Load\">CLARiTY Data File.txt</Str>"
         L"<Sta id=\"State\">1</Sta><Num id=\"Count\">201</Num><Sta id=\"Status\">2</Sta>"
         L"<Num id=\"Progress\">100</Num><Sta id=\"Exhausted\">0</Sta></Col></Col></Col></Params>");
     VjParams sample;
     bool ok=fixture && parse_params(fixture,&sample) && data_loaded(&sample) &&
         sample.has_counter && !strcmp(sample.job,"Demo") && sample.product==12 &&
-        sample.supplier==16 && sample.count==201;
+        sample.supplier==16 && sample.count==201 && sample.test_prefix &&
+        !strcmp(sample.counter_text,"000012345") && sample.counter_value==VJ_TEST_FIRST;
     SysFreeString(fixture);
     return ok || fail("Локальная проверка чтения параметров не пройдена");
 }
@@ -646,6 +649,8 @@ static void emit(bool ok) {
     number("jobFlags",observed.has_allocation,observed.job_flags);
     number("remaining",observed.has_allocation && observed.remaining<=INT_MAX,observed.remaining);
     number("counterValue",live.counter_value>=0,live.counter_value);
+    printf(",\"testPrefix\":%s,\"counterText\":",live.test_prefix?"true":"false");
+    if (*live.counter_text) json_text(live.counter_text); else printf("null");
     number("queueEmpty",live.queue_empty>=0 && live.queue_empty<=1,live.queue_empty);
     number("queueFull",live.queue_full>=0 && live.queue_full<=1,live.queue_full);
     number("resetLimitOnStartup",live.reset_limit>=0 && live.reset_limit<=1,live.reset_limit);

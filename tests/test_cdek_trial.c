@@ -5,7 +5,7 @@
 #include <assert.h>
 
 static int uploads,selections,reads,mode,remaining=10;
-enum { NORMAL,NO_REPLY,WRONG_LIMIT,LOST_ADS,BAD_FILE };
+enum { NORMAL,NO_REPLY,WRONG_LIMIT,LOST_ADS,BAD_FILE,DEFAULT_PREFIX,ZERO_START,SHORT_START };
 static int fake_device(const char *exe,const char *action,char *dst,size_t cap,unsigned timeout){
     assert(!strcmp(exe,"videojet/Videojet")&&timeout>0);
     int uploading=!strcmp(action,"testupload 192.0.2.44 CDEK_code128_AUTO 12");
@@ -23,7 +23,9 @@ static int fake_device(const char *exe,const char *action,char *dst,size_t cap,u
     if(mode==NO_REPLY)return wf_error("no confirmation");
     if(mode==LOST_ADS)app.connected=0;
     snprintf(dst,cap,"{\"ok\":true,\"selectedAt\":\"X\",\"job\":\"" WF_TEST_JOB "\",\"product\":12,"
-        "\"supplier\":16,\"testVerified\":true,\"fieldsSent\":true,\"fileVerified\":%s,\"remaining\":%d}",
+        "\"supplier\":16,\"testVerified\":true,\"testPrefix\":%s,\"counterText\":\"%s\","
+        "\"fieldsSent\":true,\"fileVerified\":%s,\"remaining\":%d}",
+        mode==DEFAULT_PREFIX?"false":"true",mode==ZERO_START?"000000000":mode==SHORT_START?"12345":"000012345",
         mode==BAD_FILE?"false":"true",mode==WRONG_LIMIT?11:remaining);
     return 1;
 }
@@ -103,10 +105,29 @@ int main(int argc,char **argv){
     assert(!DO("upload",0));restart();state(5,"upload_unknown");
     assert(!DO("select",5)&&DO("finish",5));
     assert(cdl_test(&wf.l,"SELECT count(*)=5 FROM wf_trials WHERE closed IS NOT NULL"));
+    for(int id=6;id<=8;id++){
+        stopped();mode=NORMAL;assert(DO("upload",0));
+        mode=id==6?DEFAULT_PREFIX:id==7?ZERO_START:SHORT_START;
+        assert(!DO("select",id));state(id,"unknown");
+        assert(!DO("select",id)&&selections==id-1);
+        assert(DO("finish",id));
+    }
+    /* A pending 0.1.37 upload must keep its old range, including after
+       migration and a restart. No selection using the new parameters. */
+    assert(cdl_test(&wf.l,"SELECT count(*)=8 FROM wf_trials WHERE start_serial=12345"));
+    assert(cdl_exec(&wf.l,"DELETE FROM wf_trials; ALTER TABLE wf_trials DROP COLUMN start_serial;"
+        "INSERT INTO wf_trials(id,format,ip,opened,state) VALUES(9,2,'192.0.2.44','T','uploaded')"));
+    restart();restart();stopped();
+    WfTrial old;assert(wf_trial_get(&old)&&old.id==9&&old.first==1);
+    assert(!DO("select",9)&&selections==7);
+    assert(DO("finish",9));state(0,"idle");
+    mode=NORMAL;
+    assert(DO("upload",0));assert(wf_trial_get(&old)&&old.first==12345);
+    assert(DO("finish",10));state(0,"idle");
     assert(cdl_test(&wf.l,"SELECT next=100000 FROM formats WHERE format=2"));
     assert(cdl_test(&wf.l,"SELECT count(*)=0 FROM wf_boxes"));
     assert(action("{\"action\":\"open\",\"format\":2,\"operatorId\":1,\"first\":100000}",1));
-    stopped();assert(!DO("upload",0)&&uploads==5&&selections==4);
+    stopped();assert(!DO("upload",0)&&uploads==9&&selections==7);
     CdekJob j={0};assert(cdl_active(&wf.l,&j)&&j.first==100000&&j.last==199999);
     cdl_shutdown(&wf.l);
     puts("PASS: isolated 10-print trial, stopped guards, lost ACK/ADS, stale selection, no replay, USB unchanged");

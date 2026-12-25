@@ -6,7 +6,7 @@ const {chromium}=require('playwright');
 const [url,token,,out]=process.argv.slice(2);
 const base=new URL(url).origin,headers={'X-SCADA-Token':token};
 const job='CDEK_code128_AUTO',ip='192.0.2.44';
-const idle=()=>({state:'idle',id:0,ip:'',format:0,selectedAt:'',job});
+const idle=()=>({state:'idle',id:0,first:12345,ip:'',format:0,selectedAt:'',job});
 const lost='Результат активации неизвестен. Проверьте очередь Videojet.';
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.SCADA_BROWSER,headless:true,args:['--disable-gpu']});
@@ -60,11 +60,12 @@ const lost='Результат активации неизвестен. Пров
     }
     data.test.state='selected';data.test.selectedAt='2026-01-02T03:04:05';
     data.video={job,product:12,supplier:16,selectedAt:data.test.selectedAt,remaining:10,
-     testVerified:true,fieldsSent:true,fileVerified:true,batch:0};
+     testVerified:true,testPrefix:true,counterText:'000012345',fieldsSent:true,fileVerified:true,batch:0};
    }else if(action==='teststatus'){
     // A different activation, even for the same job, must not look like this run.
     data.video.selectedAt=++reads===1?'2026-01-02T03:04:06':data.test.selectedAt;
     data.video.remaining=reads===1?4:0;
+    data.video.counterText=reads===1?'000012351':'000012355';
    }else{
     data.test=idle();data.video=null;
    }
@@ -95,7 +96,10 @@ const lost='Результат активации неизвестен. Пров
     await dialog.locator('[name="verified"]').check();
    }
    assert(await yes.isEnabled());
-   if(action==='testselect'&&!loseAck)await frame('confirm');
+   if(action==='testselect'&&!loseAck){
+    for(const serial of ['000012345','000012354'])assert((await dialog.innerText()).includes('[T12]16'+serial));
+    await frame('confirm');
+   }
    // A second delivery of the button click must not send a second POST.
    await yes.evaluate(b=>{b.click();b.click();});
    await dialog.waitFor({state:'hidden'});
@@ -108,10 +112,10 @@ const lost='Результат активации неизвестен. Пров
    if(!loseAck){
     const format=scope.locator('[name="format"]');
     await format.selectOption('4');
-    assert((await scope.innerText()).includes('[T14]16000000001'));
+    assert((await scope.innerText()).includes('[T14]16000012345'));
     await format.selectOption('2');
     assert.equal(await scope.locator('[name="testip"]').inputValue(),ip);
-    for(const serial of ['000000001','000000010'])assert((await scope.innerText()).includes('[T12]16'+serial));
+    for(const serial of ['000012345','000012354'])assert((await scope.innerText()).includes('[T12]16'+serial));
     await frame('start');
     await button('testupload').tap();
     assert((await dialog.innerText()).includes(ip));

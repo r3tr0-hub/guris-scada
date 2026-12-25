@@ -13,6 +13,8 @@
 
 #define VJ_HASH "dda7d181266958ec48fa7dedef890c01e85036be8a30b43f86af0dda3d611aed"
 #define VJ_TEST_JOB "CDEK_code128_AUTO"
+#define VJ_TEST_PREFIX "[T"
+#define VJ_TEST_FIRST 12345
 #define VJ_TEST_LIMIT 10
 enum { VJ_PRODLIMIT=1, VJ_LINEUPDATE=0x80, VJ_EXPIRED=0x100 };
 
@@ -36,7 +38,8 @@ typedef struct {
     char job[256];
     int product, supplier, count, state, status, progress, exhausted, counter_value;
     int queue_empty, queue_full, reset_limit;
-    bool file, has_counter, has_type, has_value, line_select;
+    bool file, has_counter, has_type, test_prefix, line_select;
+    char counter_text[10];
     unsigned seen;
 } VjParams;
 
@@ -67,7 +70,7 @@ static bool param(VjParams *p, const char *path, const char *value) {
         "Imaging/UserFields/5-1-1/Type", "Imaging/UserFields/5-1-1/Value",
         "Imaging/Line Selection/EnableLineSelection",
         "Imaging/UpdateQueue/QueueEmpty", "Imaging/UpdateQueue/QueueFull",
-        "Imaging/ResetPrintLimitOnStartup"
+        "Imaging/ResetPrintLimitOnStartup", "Imaging/UserFields/1-1/Value"
     };
     for (unsigned i=0; i<sizeof keys/sizeof *keys; ++i) {
         if (strcmp(path,keys[i])) continue;
@@ -92,11 +95,15 @@ static bool param(VjParams *p, const char *path, const char *value) {
                 break;
             }
             case 9: p->has_type=true; p->has_counter=n==5; break;
-            case 10: p->has_value=true; p->counter_value=n; break;
+            case 10:
+                p->counter_value=n;
+                if (n>=0 && strlen(value)==9) strcpy(p->counter_text,value);
+                break;
             case 11: p->line_select=n!=0; break;
             case 12: p->queue_empty=n; break;
             case 13: p->queue_full=n; break;
             case 14: p->reset_limit=n; break;
+            case 15: p->test_prefix=!strcmp(value,VJ_TEST_PREFIX); break;
         }
         break;
     }
@@ -146,10 +153,14 @@ static bool test_verified(const VjInfo *i,const VjParams *p) {
     return i->has_job && i->has_state && i->has_counts && i->has_allocation &&
         *i->selected && !strcmp(i->name,VJ_TEST_JOB) && !strcmp(p->job,i->name) &&
         !i->fault_type && !*i->fault && !(i->flags&0x4d) && !p->line_select &&
-        p->product>=11 && p->product<=15 && p->supplier==16 && (!p->has_type || p->has_counter) &&
+        p->test_prefix && p->product>=11 && p->product<=15 && p->supplier==16 &&
+        p->has_type && p->has_counter && *p->counter_text &&
         (i->job_flags&VJ_PRODLIMIT) && !(i->job_flags&VJ_LINEUPDATE) &&
         (!(i->job_flags&VJ_EXPIRED) || i->remaining==0) && i->remaining<=VJ_TEST_LIMIT &&
-        (i->remaining!=VJ_TEST_LIMIT || !p->has_value || p->counter_value==1);
+        /* At zero allocation, the counter can already show the next value. */
+        p->counter_value>=VJ_TEST_FIRST &&
+        p->counter_value<=VJ_TEST_FIRST+VJ_TEST_LIMIT-1+(i->remaining==0) &&
+        (i->remaining!=VJ_TEST_LIMIT || p->counter_value==VJ_TEST_FIRST);
 }
 static bool test_started(const VjInfo *before,const VjInfo *now,const VjParams *p,int product) {
     return test_verified(now,p) && !same_selection(before,now) && now->remaining==VJ_TEST_LIMIT &&
@@ -179,13 +190,17 @@ static const char *test_timeout_message(const VjInfo *before,const VjInfo *now,
     if (!now->has_state || !now->has_counts || now->fault_type || *now->fault ||
         (now->flags&0x7d) || now->total!=before->total || p->line_select)
         return "Не запускайте КП4. Сверьте режим принтера, ошибки и общий счётчик.";
+    if (!p->test_prefix)
+        return "Не запускайте КП4. В поле 1 не подтверждён тестовый префикс [T. Проверьте оттиск на панели.";
     if (p->product!=product || p->supplier!=16)
         return "Не запускайте КП4. В AUTO не подтверждён код продукта или поставщика. Сверьте поля 2 и 4.";
     if (!now->has_allocation || !(now->job_flags&VJ_PRODLIMIT) ||
         (now->job_flags&(VJ_LINEUPDATE|VJ_EXPIRED)) || now->remaining!=VJ_TEST_LIMIT)
         return "Не запускайте КП4. В AUTO не подтверждён остаток 10 из 10. Сверьте лимит и очередь.";
-    if ((p->has_type && !p->has_counter) || (p->has_value && p->counter_value!=1))
-        return "Не запускайте КП4. Сверьте тип счётчика в поле 5 и начальный номер 000000001.";
+    if (!p->has_type || !p->has_counter)
+        return "Не запускайте КП4. В поле 5 не подтверждён тип счётчика.";
+    if (!*p->counter_text || p->counter_value!=VJ_TEST_FIRST)
+        return "Не запускайте КП4. В поле 5 не подтверждён начальный номер 000012345.";
     return "Не запускайте КП4. Состояние AUTO не подтверждено. Проверьте панель и очередь.";
 }
 static bool make_selection(char *dst,size_t cap,const char *job,const char *product) {
@@ -200,8 +215,9 @@ static bool make_test_selection(char *dst,size_t cap,const char *job,const char 
     if (strcmp(job,VJ_TEST_JOB) || strlen(product)!=2 || decimal(product)<11 || decimal(product)>15)
         return false;
     /* Service Manual B-15: field 5, first data object, first counter. */
-    int n=snprintf(dst,cap,"<ImageData ReferenceCiff=\"" VJ_TEST_JOB "\"><Field Name=\"2\">%s</Field>"
-        "<Field Name=\"4\">16</Field><Field Name=\"5-1-1\">000000001</Field></ImageData>",product);
+    int n=snprintf(dst,cap,"<ImageData ReferenceCiff=\"" VJ_TEST_JOB "\">"
+        "<Field Name=\"1\">" VJ_TEST_PREFIX "</Field><Field Name=\"2\">%s</Field>"
+        "<Field Name=\"4\">16</Field><Field Name=\"5-1-1\">%09d</Field></ImageData>",product,VJ_TEST_FIRST);
     return n>0 && (size_t)n<cap;
 }
 #endif

@@ -42,6 +42,7 @@ typedef struct {
 static WfChannel wfc;
 static WfState wf;
 #define WF_TEST_JOB "CDEK_code128_AUTO"
+#define WF_TEST_FIRST 12345
 static int wf_test_name(const char *s){
     return s&&!sqlite3_stricmp(s,WF_TEST_JOB);
 }
@@ -207,6 +208,11 @@ static int wf_trial_init(void){
         "ip TEXT NOT NULL,opened TEXT NOT NULL,closed TEXT,selected TEXT NOT NULL DEFAULT '',"
         "state TEXT NOT NULL CHECK(state IN ('upload_unknown','uploaded','unknown','selected'))) STRICT;"
         "CREATE UNIQUE INDEX IF NOT EXISTS one_trial ON wf_trials((1)) WHERE closed IS NULL;"))
+        return wf_error(wf.l.error);
+    /* Earlier trials always started at 1. Never reinterpret an open one
+       as the new non-default counter test, even after an interrupted upload. */
+    if(!cdl_test(&wf.l,"SELECT EXISTS(SELECT 1 FROM pragma_table_info('wf_trials') WHERE name='start_serial')")&&
+       !cdl_exec(&wf.l,"ALTER TABLE wf_trials ADD COLUMN start_serial INTEGER NOT NULL DEFAULT 1"))
         return wf_error(wf.l.error);
     return 1;
 }

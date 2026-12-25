@@ -36,7 +36,11 @@ static void check_timeout_messages(VjInfo before,VjInfo now,VjParams p) {
     actual.total++;EXPECT_TIMEOUT("режим принтера");
     fields.product=14;EXPECT_TIMEOUT("поля 2 и 4");
     fields.supplier=15;EXPECT_TIMEOUT("поля 2 и 4");
-    fields.counter_value=2;EXPECT_TIMEOUT("поле 5");
+    fields.test_prefix=false;EXPECT_TIMEOUT("поле 1");
+    fields.has_type=false;EXPECT_TIMEOUT("тип счётчика");
+    fields.has_counter=false;EXPECT_TIMEOUT("тип счётчика");
+    fields.counter_text[0]=0;EXPECT_TIMEOUT("000012345");
+    fields.counter_value=2;EXPECT_TIMEOUT("000012345");
     actual.remaining=9;EXPECT_TIMEOUT("остаток 10 из 10");
     actual.has_allocation=false;EXPECT_TIMEOUT("остаток 10 из 10");
     actual.job_flags=0;EXPECT_TIMEOUT("остаток 10 из 10");
@@ -53,8 +57,9 @@ static void check_test_run(void) {
     assert(!make_test_selection(xml,sizeof xml,VJ_TEST_JOB,"00"));
     assert(!make_test_selection(xml,10,VJ_TEST_JOB,"12"));
     assert(make_test_selection(xml,sizeof xml,VJ_TEST_JOB,"12"));
-    assert(!strcmp(xml,"<ImageData ReferenceCiff=\"CDEK_code128_AUTO\"><Field Name=\"2\">12</Field>"
-        "<Field Name=\"4\">16</Field><Field Name=\"5-1-1\">000000001</Field></ImageData>"));
+    assert(!strcmp(xml,"<ImageData ReferenceCiff=\"CDEK_code128_AUTO\"><Field Name=\"1\">[T</Field>"
+        "<Field Name=\"2\">12</Field><Field Name=\"4\">16</Field>"
+        "<Field Name=\"5-1-1\">000012345</Field></ImageData>"));
     assert(VJ_PRODLIMIT==1 && VJ_TEST_LIMIT==10);
     VjParams p;
     reset_params(&p);
@@ -74,9 +79,31 @@ static void check_test_run(void) {
     VjInfo now=before;
     strcpy(now.name,VJ_TEST_JOB);strcpy(now.selected,"1.1");
     now.remaining=10;now.job_flags=VJ_PRODLIMIT;
-    assert(test_started(&before,&now,&p,12));
-    assert(param(&p,"Imaging/UserFields/5-1-1/Value","000000001"));
+    assert(param(&p,"Imaging/Preview/UserFields/1-1/Value","[T") && !p.test_prefix);
+    VjParams fields=p;
+    assert(param(&fields,"Imaging/UserFields/5-1-1/Value","000012345"));
+    assert(param(&fields,"Imaging/UserFields/5-1-1/Type","5"));
+    assert(!test_started(&before,&now,&fields,12));
+    assert(param(&fields,"Imaging/UserFields/1-1/Value","[P"));
+    assert(!fields.test_prefix && !test_verified(&now,&fields));
+    assert(!param(&fields,"Imaging/UserFields/1-1/Value","[T"));
+    assert(param(&p,"Imaging/UserFields/1-1/Value","[T") && p.test_prefix);
+    fields=p;
+    assert(param(&fields,"Imaging/UserFields/5-1-1/Value","000012345"));
+    assert(!test_verified(&now,&fields));
+    assert(param(&fields,"Imaging/UserFields/5-1-1/Type","4"));
+    assert(!test_verified(&now,&fields));
     assert(param(&p,"Imaging/UserFields/5-1-1/Type","5"));
+    assert(!test_verified(&now,&p));
+    const char *invalid[]={"","12345","0000012345","00001234x","000000000","000012346"};
+    for (unsigned j=0;j<sizeof invalid/sizeof *invalid;++j) {
+        fields=p;
+        assert(param(&fields,"Imaging/UserFields/5-1-1/Value",invalid[j]));
+        assert(!test_verified(&now,&fields));
+        if (j<4) assert(!*fields.counter_text);
+    }
+    assert(param(&p,"Imaging/UserFields/5-1-1/Value","000012345"));
+    assert(!strcmp(p.counter_text,"000012345") && p.counter_value==12345);
     assert(test_started(&before,&now,&p,12));
     check_timeout_messages(before,now,p);
     assert(!test_started(&before,&now,&p,13));
@@ -118,9 +145,20 @@ static void check_test_run(void) {
     assert(!test_verified(&now,&q));
     for (unsigned left=10;left>0;--left) {
         assert(now.remaining==left && test_verified(&now,&p));
+        q=p;q.test_prefix=false;assert(!test_verified(&now,&q));
+        q=p;q.counter_value=12355;assert(!test_verified(&now,&q));
         now.total++;now.remaining--;
+        if (left>1) {
+            ++p.counter_value;
+            snprintf(p.counter_text,sizeof p.counter_text,"%09u",12356u-left);
+        }
     }
+    assert(p.counter_value==12354 && !strcmp(p.counter_text,"000012354"));
     assert(test_verified(&now,&p) && test_can_replace(&now));
+    p.counter_value=12355;strcpy(p.counter_text,"000012355");
+    assert(test_verified(&now,&p));
+    p.counter_value=12356;strcpy(p.counter_text,"000012356");
+    assert(!test_verified(&now,&p));
 }
 int main(int argc,char **argv) {
     check_test_run();
