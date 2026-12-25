@@ -36,11 +36,15 @@ typedef struct {
     WfTrack run;
     int online,format,ok,offset,shown,observed;
     uint64_t poll,observedAt;
-    char message[640],search[80],vjson[8192],queues[32768],drives[8192];
+    char message[640],search[80],vjson[8192],videoIp[16],queues[32768],drives[8192];
     unsigned bmp,labelbmp;
 } WfState;
 static WfChannel wfc;
 static WfState wf;
+#define WF_TEST_JOB "CDEK_code128_AUTO"
+static int wf_test_name(const char *s){
+    return s&&!sqlite3_stricmp(s,WF_TEST_JOB);
+}
 static int wf_error(const char *msg){
     wf.ok=0;copy_s(wf.message,sizeof(wf.message),msg);return 0;
 }
@@ -79,9 +83,18 @@ static int wf_json_num(const char *json,const char *path){
     char num[64];
     return wf_json_val(json,path,num,sizeof(num))?cdl_number(num):-1;
 }
+static int wf_machine_stopped(void){
+    lock(&app.mutex);
+    int ok=engineering_ready(now_ms());
+    unlock(&app.mutex);
+    return ok;
+}
 static int wf_child(const char *exe,const char *args,char *out,size_t cap,unsigned timeout){
     out[0]=0;
 #ifdef _WIN32
+    int trial=!strcmp(exe,"videojet/Videojet")&&
+        (!strncmp(args,"testselect ",11)||!strncmp(args,"testupload ",11));
+    if(trial&&!wf_machine_stopped())return wf_error("Для испытания требуется остановленная КП4.");
     char utf[2600];wchar_t file[2600],cmd[3500],dir[2200],argv[512];
     snprintf(utf,sizeof(utf),"%s/workflows/%s.exe",app.base,exe);
     if(!MultiByteToWideChar(CP_UTF8,0,utf,-1,file,2600)||
@@ -107,9 +120,10 @@ static int wf_child(const char *exe,const char *args,char *out,size_t cap,unsign
     CloseHandle(pi.hThread);
     if(!attached)TerminateProcess(pi.hProcess,1);
     uint64_t until=now_ms()+timeout;
-    DWORD status=WAIT_TIMEOUT;size_t used=0;
+    DWORD status=WAIT_TIMEOUT;size_t used=0;int interrupted=0;
     while(attached&&!atomic_load(&app.stop)&&now_ms()<until){
         status=WaitForSingleObject(pi.hProcess,50);
+        if(trial&&!wf_machine_stopped()){interrupted=1;break;}
         DWORD avail=0,got=0;
         while(PeekNamedPipe(rd,NULL,0,NULL,&avail,NULL)&&avail){
             if(avail>=cap-used||!ReadFile(rd,out+used,avail,&got,NULL)||!got){attached=0;break;}
@@ -118,6 +132,7 @@ static int wf_child(const char *exe,const char *args,char *out,size_t cap,unsign
         if(status!=WAIT_TIMEOUT)break;
     }
     CloseHandle(group);CloseHandle(rd);CloseHandle(pi.hProcess);out[used]=0;
+    if(interrupted)return wf_error("КП4 вышла из останова или потеряна связь. Результат неизвестен. Сверьте Videojet.");
     if(!attached||status!=WAIT_OBJECT_0)return wf_error("Модуль не ответил вовремя. Результат неизвестен. Проверьте устройство перед повтором.");
     if(wf_json_num(out,"$.ok")!=1){
         char err[600];wf_json_val(out,"$.error",err,sizeof(err));return wf_error(err[0]?err:"Нет подтверждения операции. Проверьте устройство.");
@@ -178,14 +193,25 @@ static void wf_jobs(Buffer *b){
             char name[72];
             if(!WideCharToMultiByte(CP_UTF8,0,f.cFileName,-1,name,sizeof(name),NULL,NULL))continue;
             char *dot=strrchr(name,'.');if(!dot)continue;*dot=0;
-            if(wf_ascii(name,1,60,2)){if(n++)bf(b,",");bj(b,name);}
+            if(wf_ascii(name,1,60,2)&&!wf_test_name(name)){if(n++)bf(b,",");bj(b,name);}
         }while(n<100&&FindNextFileW(h,&f));
         FindClose(h);
     }
 #endif
     bf(b,"]");
 }
+static int wf_trial_init(void){
+    if(!cdl_exec(&wf.l,
+        "CREATE TABLE IF NOT EXISTS wf_trials("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,format INTEGER NOT NULL CHECK(format BETWEEN 1 AND 5),"
+        "ip TEXT NOT NULL,opened TEXT NOT NULL,closed TEXT,selected TEXT NOT NULL DEFAULT '',"
+        "state TEXT NOT NULL CHECK(state IN ('upload_unknown','uploaded','unknown','selected'))) STRICT;"
+        "CREATE UNIQUE INDEX IF NOT EXISTS one_trial ON wf_trials((1)) WHERE closed IS NULL;"))
+        return wf_error(wf.l.error);
+    return 1;
+}
 static int wf_init_tables(void){
+    if(!wf_trial_init())return 0;
     wf_defaults();wf_site();
     if(!cdl_exec(&wf.l,
         "CREATE TABLE IF NOT EXISTS wf_profiles(format INTEGER PRIMARY KEY,config TEXT NOT NULL);"
@@ -224,6 +250,7 @@ static int wf_save(Pair *p,int n,int engineer){
     int f=cdl_number(pair_get(p,n,"format"));if(f<1||f>5)return wf_error("Не указан формат.");
     WfProfile v=wf.profiles[f-1];
     const char *job=pair_get(p,n,"job"),*ip=pair_get(p,n,"ip");
+    if(wf_test_name(job))return wf_error("Для AUTO откройте «Тест 10 пакетов». Это отдельный шаблон.");
     if(!wf_ascii(job,1,60,2)||!ip||(*ip&&!wf_ip(ip)))return wf_error("Проверьте IPv4 и имя CIFF без расширения.");
     if(!engineer&&(strcmp(ip,v.ip)||strcmp(job,v.job)))return wf_error("Адрес и имя задания задаёт инженер.");
     v.lag=cdl_number(pair_get(p,n,"lag"));v.label.qty=cdl_number(pair_get(p,n,"qty"));

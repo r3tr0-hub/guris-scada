@@ -1,6 +1,7 @@
 #ifndef SCADA_CDEK_WORKFLOW_H
 #define SCADA_CDEK_WORKFLOW_H
 #include "cdek_host.h"
+#include "cdek_test_run.h"
 
 /* In the two commissioning snapshots Data File Count = BatchCount + 1.
    This is a candidate cut position. Never arm on counters alone. */
@@ -44,18 +45,22 @@ static int wf_export(CdekJob *j,Pair *p,int n){
 static int wf_video(const char *action,WfProfile *v){
     char args[220],output[sizeof(wf.vjson)];
     if(!wf_ip(v->ip)||!wf_ascii(v->job,1,60,2))return wf_error("Задайте IPv4 и имя задания Videojet.");
-    if(!strcmp(action,"upload")||!strcmp(action,"select"))
+    int test=!strcmp(action,"testupload")||!strcmp(action,"testselect");
+    if((!strcmp(action,"upload")||!strcmp(action,"select"))&&wf_test_name(v->job))
+        return wf_error("Шаблон AUTO доступен только в режиме испытания.");
+    if(test||!strcmp(action,"upload")||!strcmp(action,"select"))
         snprintf(args,sizeof(args),"%s %s %s %d",action,v->ip,v->job,10+v->label.format);
     else snprintf(args,sizeof(args),"%s %s",action,v->ip);
     wf.observedAt=0;
     if(strcmp(action,"status"))wf.bmp=0;
-    int success=wf_child("videojet/Videojet",args,output,sizeof(output),!strcmp(action,"status")?12000:45000);
+    int success=wf_child("videojet/Videojet",args,output,sizeof(output),test?75000:!strcmp(action,"status")?12000:45000);
     if(!success){wf.vjson[0]=0;wf.bmp=0;return 0;}
     char before[260],after[260];
     wf_json_val(wf.vjson,"$.job",before,sizeof(before));wf_json_val(output,"$.job",after,sizeof(after));
     if(strcmp(before,after))wf.bmp=0;
     wf_json_val(wf.vjson,"$.selectedAt",before,sizeof(before));wf_json_val(output,"$.selectedAt",after,sizeof(after));
-    if(strcmp(before,after))wf.bmp=0;
+    if(strcmp(before,after)||strcmp(wf.videoIp,v->ip))wf.bmp=0;
+    copy_s(wf.videoIp,sizeof(wf.videoIp),v->ip);
     copy_s(wf.vjson,sizeof(wf.vjson),output);
     if(wf_json_num(output,"$.preview")==1)wf.bmp=++wf.shown;
     wf.observedAt=now_ms();wf.format=v->label.format;
@@ -161,6 +166,10 @@ static int wf_action(Pair *p,int n,int engineer){
         return 1;
     }
     if(wf.run.armed)return wf_error("Сначала приостановите автоматическую печать.");
+    WfTrial trial;
+    if(!wf_trial_get(&trial))return 0;
+    if(!strncmp(action,"test",4))return wf_trial_action(trial,action,p,n,engineer,wf_video);
+    if(trial.id)return wf_error("Сначала завершите испытание Videojet.");
     if(IS("save"))return wf_save(p,n,engineer);
     if(IS("drives")||IS("queues")){
         char o[32768],list[32768];
@@ -197,8 +206,7 @@ static int wf_action(Pair *p,int n,int engineer){
         if(!engineer)return wf_error("Изменить задание Videojet может инженер.");
         if(strcmp(j.status,"ok"))return wf_error("Сначала выгрузите TXT.");
         if(INTVAL("confirmed")!=1)return wf_error("Нужно подтверждение операции.");
-        lock(&app.mutex);int stopped=engineering_ready(now_ms());unlock(&app.mutex);
-        if(!stopped)return wf_error("Нужны свежие данные ADS и остановленная КП4.");
+        if(!wf_machine_stopped())return wf_error("Нужны свежие данные ADS и остановленная КП4.");
         int ok=wf_video(action,v);
         if(ok&&IS("select")){
             if(wf_json_num(wf.vjson,"$.fieldsSent")!=1)return wf_error("Сверьте введённые поля на панели принтера.");
@@ -252,6 +260,8 @@ static void wf_publish(int done){
     if(!wf.online)bf(&b,"null");
     else if(!cdl_json(&wf.l,&b,wf.search,wf.offset))b.failed=1;
     bf(&b,",\"jobs\":");wf_jobs(&b);
+    bf(&b,",\"test\":");if(wf.online)wf_trial_json(&b);else bf(&b,"null");
+    bf(&b,",\"videoIp\":");bj(&b,wf.videoIp);
     bf(&b,",\"profiles\":[");
     for(int i=0;i<5;i++){if(i)bf(&b,",");wf_profile_json(&b,&wf.profiles[i]);}
     bf(&b,"],\"armed\":%s,\"first\":%d,\"current\":%d,\"format\":%d,\"offset\":%d,\"search\":",

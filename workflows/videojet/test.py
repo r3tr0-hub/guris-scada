@@ -29,7 +29,9 @@ def replay(exe, archive, tmp):
     fields=[pairs["Imaging/UserFields/"+s+"/Value"] for s in ("2-1","4-1")]
     count=int(pairs["Imaging/CLARiTY Data File/Count"])
     expected=" ".join(["ready",jobs[0]["job"],*fields,str(count)])
-    assert run(str(exe),str(rows)).strip()==expected
+    queue=" ".join(["queue",*(pairs.get("Imaging/"+key,"-1") for key in
+            ("UpdateQueue/QueueEmpty","UpdateQueue/QueueFull","ResetPrintLimitOnStartup"))])
+    assert run(str(exe),str(rows)).splitlines()==[queue,expected]
     print("PASS",archive.name,"product",fields[0],"supplier",fields[1],
           "DataFile",count,"batch",counts[0]["batch_count"])
 
@@ -37,6 +39,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc",default="cc")
     parser.add_argument("--dll",type=Path)
+    parser.add_argument("--auto-job",type=Path)
     parser.add_argument("archives",type=Path,nargs="*")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as d:
@@ -44,13 +47,18 @@ def main():
         exe=tmp/"test-model"
         run(args.cc,"-Wall","-Wextra","-Werror","-std=c11",str(BASE/"test_model.c"),"-o",str(exe))
         assert run(str(exe)).strip()=="ready DEMO 12 16 201"
-        print("PASS no-hardware model, guards, field XML")
+        print("PASS USB and ten-print test, guards, allocation progress and field XML")
         for archive in args.archives:
             replay(exe,archive,tmp)
     if args.dll:
         sha=hashlib.sha256(args.dll.read_bytes()).hexdigest()
         assert ('#define VJ_HASH "'+sha+'"') in (BASE/"model.h").read_text()
         print("PASS supported ZBC2.dll checksum")
+    if args.auto_job:
+        sha=hashlib.sha256(args.auto_job.read_bytes()).hexdigest()
+        assert args.auto_job.name=="CDEK_code128_AUTO.ciff"
+        assert ('#define VJ_AUTO_HASH "'+sha+'"') in (BASE/"auto_job.h").read_text()
+        print("PASS pinned test CIFF checksum")
 
 if __name__=="__main__":
     main()

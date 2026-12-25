@@ -9,8 +9,8 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     const btn=(id,label,style='',off=false)=>`<button type="button" class="${style}" data-wf="${id}" ${off?'disabled':''}>${esc(label)}</button>`;
     const inp=(id,title,value='',extra='')=>`<label>${esc(title)}<input name="${id}" value="${esc(value)}" ${extra}></label>`;
     const pick=(id,title,list,selected)=>`<label>${esc(title)}<select name="${id}">${list.map(([k,v])=>`<option value="${esc(k)}" ${String(k)===String(selected)?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`;
-    const fmts=[1,2,3,4,5].map(x=>[x,`А${x}  ·  [P1${x}]`]),tabs=['Задание','Videojet','Короб','Этикетка','Журнал','База'];
-    let active=false,tab=0,fmt=2,data,rev=-1,fetching=false,sending=false,role,wait=false,interval,selectedOp,renderKey='',dialog;
+    const fmts=[1,2,3,4,5].map(x=>[x,`А${x}  ·  [P1${x}]`]),tabs=['1. Задание и USB','2. Videojet','4. Упаковка','3. Этикетка','Журнал','База'];
+    let testIp='',testView='',active=false,tab=7,fmt=2,data,rev=-1,fetching=false,sending=false,role,wait=false,interval,selectedOp,renderKey='',dialog;
     const name=k=>el(`[name="${k}"]`), val=k=>name(k)?.value.trim()??'';
     const p=()=>data.profiles[fmt-1], j=()=>data.ledger.active;
     const stateName=x=>({ok:'TXT проверен',pending:'Ожидает записи',writing:'Запись на USB',failed:'Ошибка записи'})[x]||'—';
@@ -18,12 +18,16 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     const row=(...body)=>`<div class="wf-row">${body.join('')}</div>`;
     const note=(x,tone='')=>`<p class="${tone}">${esc(x)}</p>`;
     const section=(...parts)=>`<div class="wf-panels">${parts.join('')}</div>`;
-    function confirmAction(title,text,yes) {
+    function confirmAction(title,text,yes,check='',caption='Подтвердить') {
         if(dialog?.open)return;
         dialog=el('dialog');
-        dialog.innerHTML=`<h3>${esc(title)}</h3><p>${esc(text)}</p><div>${btn('cancel','Отмена')}${btn('confirm','Подтвердить','wf-primary')}</div>`;
+        dialog.innerHTML=`<h3>${esc(title)}</h3><p>${esc(text)}</p>
+          ${check?`<label class="wf-check"><input type="checkbox" name="verified">${esc(check)}</label>`:''}
+          <div>${btn('cancel','Отмена')}${btn('confirm',caption,'wf-primary',!!check)}</div>`;
+        const confirm=dialog.querySelector('[data-wf=confirm]');
+        if(check)dialog.querySelector('input').onchange=e=>{confirm.disabled=!e.target.checked;};
         dialog.querySelector('[data-wf=cancel]').onclick=()=>dialog.close();
-        dialog.querySelector('[data-wf=confirm]').onclick=()=>{dialog.close();yes();};
+        confirm.onclick=()=>{if(!dialog.open||confirm.disabled)return;confirm.disabled=true;dialog.close();yes();};
         dialog.showModal();
     }
     function setup(){
@@ -41,7 +45,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     function jobPage(l,a,q){
         if(!l.initialized||l.review)return setup();
         const first=l.next[fmt-1], ops=l.operators.filter(x=>x.active).map(x=>[x.id,x.name]);
-        const start=!a?wrap('Выдача на КП4',
+        const start=!a?wrap('Новое задание',
             row(pick('format','Формат',fmts,fmt),pick('operatorId','Оператор',[['','Выберите оператора'],...ops],selectedOp))+
             `<div class="wf-serial">${first<=999900000?range(first,first+99999):'Номера исчерпаны'}</div>`+
             note(`100 000 номеров  ·  Код продукта ${10+fmt}  ·  Поставщик 16`)+
@@ -49,10 +53,10 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             wrap(`Задание №${a.id} · А${a.format}`,`<div class="wf-serial">${range(a.first,a.last)}</div>`+
             note(a.operator+' · '+when(a.opened))+
             note(stateName(a.status)+(a.error?' · '+a.error:''),a.status==='ok'?'good':'warn')+
-            row(btn('go1','К принтеру','wf-primary'),btn('close','Закрыть задание','wf-danger',data.armed)));
-        const usb=wrap('CLARiTY Data File.txt',
+            row(a.status==='ok'?btn('go1','Далее → Videojet','wf-primary'):'',btn('close','Закрыть задание','wf-danger',data.armed)));
+        const usb=wrap('Запись на флешку',
             note(`КП4  ·  А${fmt}  ·  На принтере ввести ${10+fmt} и 16`)+
-            (!a?note('Сначала откройте задание. Выданный диапазон сохранится до записи на USB.'):
+            (!a?note('Выберите оператора и откройте задание. Затем вставьте флешку для записи CLARiTY Data File.txt.'):
             a.status==='ok'?note('Файл проверен. Загрузите его на панели Videojet перед выбором задания. Повторная выдача файла заблокирована.','good'):
             row(btn('drives','Обновить USB'),pick('drive','Флешка',[['','Выбрать диск'],...data.drives.map((d,i)=>[i,`${d.letter}:  ·  ${d.prior==='empty'?'нет файла':'файл существует'}`])],''))+
             btn('export',a.status==='failed'?'Повторить выгрузку':'Записать на USB','wf-primary')));
@@ -60,7 +64,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             row(`<strong>${q.qty} шт. в коробе</strong>`,`<strong>Поправка ${q.lag} шт.</strong>`,btn('go3','Настроить этикетку')),'wf-wide'));
     }
     function videoPage(l,a,q){
-        const v=data.format===fmt?data.video:null;
+        const v=data.format===fmt&&data.videoIp===q.ip?data.video:null;
         const matched=a&&a.status==='ok'&&v?.ready&&v.job===q.job&&v.product===fmt+10&&v.supplier===16;
         const cut=matched?a.first+v.dataCount-2-q.lag:-1;
         const estimate=matched&&cut>=a.first&&cut<=a.last?note('Расчёт на выходе '+pre(fmt)+pad(cut)+' · Поправка '+q.lag+' шт.','good'):'';
@@ -69,14 +73,14 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         return section(
             wrap('Videojet DataFlex 6330',
                 row(inp('ip','IPv4 · ZBC2',q.ip,readOnly),inp('job','Задание · CIFF',q.job,readOnly+' list="wfJobs"')+`<datalist id="wfJobs">${(data.jobs||[]).map(x=>`<option value="${esc(x)}"></option>`).join('')}</datalist>`)+
-                (role?row(btn('save','Сохранить'),btn('upload','Загрузить CIFF','',!a||data.armed),btn('select','Активировать','wf-primary',!a||data.armed)):'')+
+                (role?row(btn('save','Сохранить'),btn('upload','Загрузить CIFF','',a?.status!=='ok'||data.armed),btn('select','Активировать','wf-primary',a?.status!=='ok'||data.armed)):'')+
                 note(`Продукт ${10+fmt}  ·  Поставщик 16. Загрузка берёт файл из local/cdek/jobs. Активация выбирает задание в памяти принтера.`)+
-                row(btn('status','Прочитать состояние'),btn('preview','Получить отпечаток'))),
+                row(btn('status','Проверить связь'),btn('preview','Получить отпечаток'))),
             wrap('Фактическое задание',
-                `<div class="wf-serial">${esc(v?.job||'—')}</div>`+
+                `<div class="wf-serial">${esc(v?.job||'Нет данных')}</div>`+
                 (v?note(`Продукт ${v.product??'—'}  ·  Поставщик ${v.supplier??'—'}  ·  DataFile ${v.dataCount??'—'}`,v.ready?'good':'warn')+
                 note(v.fault||`Счётчик партии ${v.batch??'—'} · Снимок при последнем чтении`)+estimate:note('Для работающего задания достаточно чтения.'))+
-                (v&&data.bmp?preview('image','Предпросмотр Videojet'):'<div class="wf-placeholder">BMP · Videojet</div>')));
+                (v&&data.bmp?preview('image','Предпросмотр Videojet'):'<div class="wf-placeholder">Отпечаток Videojet</div>')+(a&&a.status==='ok'?btn('go3','Далее → Этикетка','wf-primary'):'')));
     }
     function boxPage(l,a,q){
         const b=data.boxes.find(x=>x.job===a?.id);
@@ -101,15 +105,17 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         return section(wrap('Короб и принтер',
             row(inp('qty','Пакетов в коробе',q.qty,'type="number" min="1" max="100000"'),inp('lag','Поправка, шт. (0–20)',q.lag,'type="number" min="0" max="20"'))+
             row(pick('printer','Очередь TE200',choices,q.printer),btn('queues','Найти принтер'))+
+            row(btn('save','Сохранить для А'+fmt,'wf-primary',data.armed),a?btn('go2','Далее → Упаковка'):'')+
+            '<details><summary>Реквизиты, дата и смена</summary>'+
             row(inp('sku','Артикул',q.sku),inp('lot','Партия на ярлыке',q.lot))+
             inp('title','Наименование',q.title)+inp('maker','Производитель и адрес',q.maker)+
             row(inp('packer','Упаковщик',q.packer),inp('inspector','Контролёр',q.inspector))+
             row(inp('date','Дата',q.date||date()),inp('shift','Смена',q.shift))+
-            btn('save','Сохранить для А'+fmt,'wf-primary',data.armed)),
+            '</details>'),
             wrap('Этикетка 75 × 120 мм',
+            (a?row(inp('serial','Первый номер',pad(a.first),'maxlength="16"'),btn('label','Просмотр без печати','',data.armed)):btn('sample','Образец без выдачи номеров'))+
             (data.labelbmp?preview('label','Макет этикетки'):'<div class="wf-placeholder">TSC TE200</div>')+
-            note('Поперёк рулона 75 мм. Поправка вычитается из позиции принтера. Партия печатается только на этикетке.')+
-            (a?inp('serial','Первый номер для просмотра',pad(a.first),'maxlength="16"')+btn('label','Предпросмотр без печати','',data.armed):btn('sample','Образец без выдачи номеров'))));
+            note('75 мм поперёк рулона. Поправка вычитается из позиции принтера. Партия относится только к этикетке.')));
     }
     function history(l,a){
         return wrap('Найти линию по коду пакета',
@@ -122,25 +128,91 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     function admin(l){
         if(!l.initialized||l.review)return setup();
         return section(wrap('Следующие свободные номера',l.next.map((v,i)=>row(`<b>А${i+1}</b>`,`<strong>${pad(v)}</strong>`)).join('')+
-            (role?btn('backup','Создать резервную копию','',data.armed)+note(l.lastBackup||'local/cdek/'):'')+note('Выдача разрешена только на одном компьютере. Старая программа должна быть отключена.')),
+            (role?btn('backup','Создать резервную копию','',data.armed)+note(l.lastBackup||'local/cdek/'):'')+note('Выдавайте номера с одного компьютера. Закройте старую программу.')),
             wrap('Операторы',role?l.operators.map(x=>row(inp('op'+x.id,x.active?'':'Скрыт',x.name),btn('op'+x.id,'Сохранить'),btn('hide'+x.id,x.active?'Скрыть':'Вернуть'))).join('')+
             row(inp('op0','Новый оператор'),btn('op0','Добавить')):note('Для изменений войдите как инженер.')));
     }
 
 
+    function modes(l,a){
+        function card(k,tone,icon,tag,title,body,link,disabled){
+            return `<button type="button" class="wf-mode ${tone}" data-wf="go${k}" ${disabled?'disabled':''}>
+              <span class="wf-type"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icon}"/></svg>${tag}</span>
+              <strong>${title}</strong><span class="wf-hint">${esc(body)}</span>
+              <span class="wf-link">${link}<b>→</b></span></button>`;
+        }
+        const detail=a?`А${a.format} · ${range(a.first,a.last)} · ${stateName(a.status)}`:
+            (l.initialized&&!l.review?'Выдача номеров, запись файла на флешку и этикетки коробов.':'Сначала перенесите базу или задайте начальные номера.');
+        return section(
+            card(0,'','M8 8V2h8v6M6 8h12v10l-3 4H9l-3-4zM10 5v1m4-1v1m-4 9h4','USB · 100 000 номеров',
+                a?'Задание №'+a.id:'Рабочий тираж',detail,a?'Продолжить':l.initialized&&!l.review?'Открыть форму':'Настроить базу',false),
+            card(6,'wf-demo','M9 3h6M10 3v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M8 14h8','ZBC2 · Без флешки',
+                'Тест 10 пакетов',a?'Доступен после закрытия рабочего задания.':!role?'Для проверки счётчика войдите как инженер.':'Отдельный код с буквой T. Рабочие номера не расходуются.',
+                'Проверить счётчик',!!a||!role||data.armed));
+    }
+    function trialPage(l,a,q){
+        const t=data.test,locked=!!t.id,ip=locked?t.ip:testIp||q.ip;
+        const idle=t.state==='idle',loaded=t.state==='uploaded',selected=t.state==='selected';
+        const uncertain=!idle&&!loaded&&!selected;
+        const v=(locked||testView===ip)&&data.videoIp===ip?data.video:null;
+        const valid=selected&&v?.testVerified&&v.job===t.job&&v.selectedAt===t.selectedAt&&
+            v.product===10+fmt&&v.supplier===16&&Number.isInteger(v.remaining)&&v.remaining>=0&&v.remaining<=10;
+        const first='[T1'+fmt+']16'+pad(1),last='[T1'+fmt+']16'+pad(10);
+        const codes=`<div class="wf-codes"><span>Первый</span><strong>${first}</strong><span>Десятый</span><strong>${last}</strong></div>`;
+        const title=idle?'Подготовка принтера':loaded?'Активация задания':selected?'Контроль тиража':'Нужна сверка на принтере';
+        const details=locked?row(`<strong>А${fmt}</strong><span>${esc(t.ip)}</span>`):
+            row(pick('format','Формат',fmts.map(([f])=>[f,`А${f} · [T1${f}]`]),fmt),inp('testip','IP Videojet',ip,'inputmode="decimal" maxlength="15"'));
+        const tools=row(btn('teststatus',selected?'Считать остаток':'Проверить связь',selected?'wf-primary':'',!role),
+            btn('testpreview','Отпечаток','',!role));
+        const op=idle?btn('testupload','Загрузить тестовый шаблон','wf-primary',!role):
+            loaded?btn('testselect','Активировать 10 отпечатков','wf-primary',!role):'';
+        const done=locked?btn('testfinish',loaded||t.state==='upload_unknown'?'Закрыть проверку':'Завершить тест','',!role):'';
+        const hint=!role?'Войдите как инженер.':idle?'Остановите КП4. Загрузка сохранит шаблон без запуска печати.':
+            loaded?'Файл проверен. На панели Videojet убедитесь, что очередь заданий пуста.':
+            uncertain?'Не отправляйте команду повторно. Проверьте задание и очередь на панели.':
+            !valid?'Сверьте задание и лимит на панели. Считайте остаток перед продолжением.':
+            v.remaining===0?'Лимит исчерпан. Остановите КП4 и проверьте десятый пакет.':
+            'Сверьте первый код. Подачу запускают на станке. Остановите КП4 после десятого пакета.';
+        return section(wrap(title,details+
+            (selected&&valid?`<div class="wf-meter"><strong>Осталось ${v.remaining} из 10</strong> по последнему чтению</div><progress max="10" value="${10-v.remaining}"></progress>`:'')+
+            note(hint,uncertain||selected&&!valid?'warn':'')+(selected?tools+row(done):row(op,done)+tools)),
+            wrap(esc(t.job),codes+note('Образцы с буквой T отложите отдельно. Этикетки коробов отключены.')+
+              (selected||uncertain?note('После перезагрузки Videojet не продолжайте тест. Лимит может сброситься.','warn'):'')+
+              (v&&data.format===fmt?'<div class="wf-readback">'+note('На принтере · '+(v.job||'задание не выбрано')+(v.fault?' · '+v.fault:''),v.fault?'warn':'')+
+              (!selected&&v.queueEmpty!=null&&v.queueFull!=null?
+                (v.queueEmpty===1&&v.queueFull===0?note('Очередь пуста','good'):note('Проверьте очередь заданий Videojet','warn')):'')+
+              (data.bmp?preview('image','Отпечаток Videojet'):'')+'</div>':''))
+        );
+    }
     function draw(){
         if(!data?.ledger){page.innerHTML=note(data?.message||'Открытие базы…','warn');return;}
-        const l=data.ledger,a=j();
-        if(a)fmt=a.format;
+        const l=data.ledger,a=j(),t=data.test;
+        if(t?.id){tab=6;fmt=t.format;}
+        if(a){fmt=a.format;if(tab===6)tab=0;}
+        const home=tab===7,trial=tab===6;
         const q=p(),top=el('.wf-content')?.scrollTop||0;
-        page.innerHTML=`<div class="wf-tabs"><button type="button" data-page="workflows" title="Сценарии">‹</button>${tabs.map((x,i)=>btn('go'+i,x,tab===i?'wf-active':'')).join('')}</div>
-          <div class="wf-strip"><b>КП4</b>${a?`<strong>А${fmt} · №${a.id}</strong> <span>${range(a.first,a.last)}</span>`:(tab===1||tab===3?pick('format','',fmts,fmt):'<span>Нет открытого задания</span>')}
-          <span class="${data.armed?'good':'muted'}">${data.armed?'● Автопечать':'Автопечать выключена'}</span>${data.armed?btn('pause','Пауза','wf-danger'):''}</div>
-          <div class="wf-content">${[jobPage,videoPage,boxPage,labelPage,history,admin][tab](l,a,q)}</div>
+        const back='<button type="button" data-page="workflows" title="К сценариям">‹ Сценарии</button>';
+        const nav=i=>btn('go'+i,tabs[i],tab===i?'wf-active':'');
+        let bar,strip;
+        if(home){
+            bar=back+'<strong>СДЭК · Code 128</strong>'+nav(4)+nav(5);
+            strip='<b>КП4</b> <strong>Выберите режим</strong><span class="muted">Videojet DataFlex 6330</span>';
+        }else if(trial){
+            const step=t.state==='idle'?0:t.state==='uploaded'?1:2;
+            bar=(t.id?back:btn('go7','‹ Режимы'))+['1. Загрузка','2. Активация','3. Сверка'].map((x,i)=>`<span class="wf-stage ${step===i?'wf-current':''}">${x}</span>`).join('');
+            strip='<b>КП4</b> <strong class="warn">Тест · 10 пакетов</strong><span>Счётчик Videojet · Без USB</span>';
+        }else{
+            bar=btn('go7','‹ Режимы')+[0,1,3,2,4,5].map(nav).join('');
+            strip=`<b>КП4 · USB</b>${a?`<strong>А${fmt} · №${a.id}</strong> <span>${range(a.first,a.last)}</span>`:(tab===1||tab===3?pick('format','',fmts,fmt):'<span>Нет открытого задания</span>')}`;
+        }
+        if(!trial&&(!home||data.armed))strip+=`<span class="${data.armed?'good':'muted'}">${data.armed?'● Автопечать':'Автопечать выключена'}</span>${data.armed?btn('pause','Пауза','wf-danger'):''}`;
+        page.innerHTML=`<div class="wf-tabs ${home?'wf-home':trial?'wf-trial':''}">${bar}</div>
+          <div class="wf-strip">${strip}</div>
+          <div class="wf-content">${[jobPage,videoPage,boxPage,labelPage,history,admin,trialPage,modes][tab](l,a,q)}</div>
           <div class="wf-result" aria-live="polite"></div><dialog></dialog>`;
         el('.wf-content').scrollTop=top;
         for(const canvas of page.querySelectorAll('canvas[data-pic]'))loadPreview(canvas);
-        notify(data.message||'КП4 · CDEK',!data.ok);
+        notify(data.message||(trial?'Тестовый режим. SCADA не запускает движение станка.':'КП4 · СДЭК'),!data.ok);
     }
     // Keep image URLs and interactive image targets out of the kiosk DOM.
     function preview(kind,title){
@@ -180,10 +252,11 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         try{
             const r=await api('/api/cdek');
             if(!active||sending||r.rev<rev)return;
-            if(!r.data||r.busy){wait=!!r.busy;notify('Выполняется операция…');return;}
+            if(!r.data||r.busy){wait=!!r.busy;notify(tab===6?'Дождитесь ответа Videojet. Не запускайте КП4.':'Выполняется операция…');return;}
             if(!active)return;
             const key=[r.rev,r.data.armed,tab===2?r.data.current:'',r.data.message,isEngineer(),tab===1?r.data.video?.dataCount:''].join('|');
             if(dialog?.open)return;
+            if(data?.test?.id&&!r.data.test?.id)tab=7;
             role=isEngineer();data=r.data;rev=r.rev;
             if(wait||renderKey!==key){renderKey=key;wait=false;draw();}
         }catch(e){notify('Не удалось получить состояние. Проверьте соединение со SCADA.',true);renderKey='';}
@@ -200,14 +273,26 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     }
     async function send(action,fields={}){
         if(sending||(wait&&action!=='pause'))return;
-        sending=true;notify('Выполняется операция…');
+        sending=true;notify(['testupload','testselect'].includes(action)?'Дождитесь подтверждения Videojet. Не запускайте КП4.':'Выполняется операция…');
         try{await api('/api/cdek',{action,rev,format:fmt,id:j()?.id||0,...fields});wait=true;}
         catch(e){notify(e.message,true);}
         finally{sending=false;setTimeout(refresh,100);}
     }
     page.addEventListener('change',e=>{
-        if(e.target.name==='format'){fmt=+val('format');draw();}
+        if(e.target.name==='format'){
+            if((tab===1||tab===3)&&dirtyProfile()){
+                e.target.value=fmt;
+                return notify('Сохраните параметры перед сменой формата.',true);
+            }
+            fmt=+val('format');testView='';draw();
+        }
         if(e.target.name==='operatorId')selectedOp=val('operatorId');
+    });
+    page.addEventListener('input',e=>{
+        if(e.target.name==='testip'){
+            testIp=val('testip');testView='';
+            el('.wf-readback')?.remove();
+        }
     });
     function dirtyProfile(){
         return [...page.querySelectorAll('input,select')].some(x=>Object.hasOwn(p(),x.name)&&x.name!=='format'&&String(p()[x.name]||(x.name==='date'?date():p()[x.name]))!==val(x.name));
@@ -218,7 +303,27 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         if(sending||wait&&k!=='pause')return;
         const l=data.ledger,a=j(),q=p(),f=fmt;
         const ask=(title,text,action,args={})=>confirmAction(title,text,()=>send(action,args));
-        if(k.startsWith('go')){tab=+k.slice(2);draw();el('.wf-content').scrollTop=0;return;}
+        if(k.startsWith('go')){
+            const navigate=()=>{tab=+k.slice(2);testView='';draw();el('.wf-content').scrollTop=0;};
+            if((tab===1||tab===3)&&dirtyProfile())
+                return confirmAction('Покинуть страницу?','Введённые параметры ещё не сохранены.',navigate,'','Выйти без сохранения');
+            navigate();return;
+        }
+        if(k.startsWith('test')){
+            const t=data.test,ip=t.id?t.ip:val('testip'),args={testId:t.id,ip,confirmed:1};
+            const who=`КП4 · А${f} · ${ip} · ${t.job}`;
+            if(!ip)return notify('Укажите IP Videojet.',true);
+            testView=ip;
+            if(k==='teststatus'||k==='testpreview')return send(k,args);
+            if(k==='testupload')return confirmAction('Загрузить тестовый шаблон?',who+'. Остановите машину. Одноимённый неактивный шаблон на принтере будет заменён.',()=>send(k,args),'','Загрузить');
+            if(k==='testselect')return confirmAction('Активировать тестовый тираж?',who+`. От [T1${f}]16000000001 до [T1${f}]16000000010. Печать начнётся по сигналам станка. Дождитесь подтверждения. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. Очередь Videojet пуста. Тестовые пакеты пойдут отдельно.','Активировать');
+            if(k==='testfinish'){
+                const sent=['selected','unknown'].includes(t.state);
+                return confirmAction('Закрыть запись испытания?',who+'. Закрытие записи не останавливает КП4 и не снимает задание на принтере.',
+                    ()=>send(k,{...args,verified:+sent}),sent?'КП4 остановлена, тестовое задание снято, очередь Videojet пуста.':'','Закрыть запись');
+            }
+            return;
+        }
         if(k==='open'){
             if(!val('operatorId'))return notify('Выберите оператора.',true);
             const first=l.next[f-1];
@@ -251,5 +356,5 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         send(k);
     });
     page.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.name==='search')el('[data-wf=find]')?.click();});
-    return {show(next){active=next==='cdek';clearInterval(interval);dialog?.close();if(active){renderKey='';refresh();interval=setInterval(refresh,750);}else if(data?.armed||wait||sending){interval=setInterval(watch,3000);}}};
+    return {show(next){active=next==='cdek';clearInterval(interval);dialog?.close();if(active){tab=data?.armed?2:7;renderKey='';refresh();interval=setInterval(refresh,750);}else if(data?.armed||wait||sending){interval=setInterval(watch,3000);}}};
 }};

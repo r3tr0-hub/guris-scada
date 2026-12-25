@@ -19,7 +19,7 @@ bmp[62]=0x80; // one white pixel at top left on black
   await page.route('**/api/cdek',async route=>{
    if(route.request().method()!=='GET')return route.continue();
    const response=await route.fetch(),json=await response.json();
-   if(json.data)Object.assign(json.data,{format:2,video:{job:'CDEK_code128'},bmp:1,labelbmp:1});
+   if(json.data)Object.assign(json.data,{format:2,videoIp:json.data.profiles[1].ip,video:{job:'CDEK_code128'},bmp:1,labelbmp:1});
    await route.fulfill({response,json});
   });
   await page.route(/\/api\/cdek\/(label|image)$/,route=>{
@@ -56,7 +56,7 @@ bmp[62]=0x80; // one white pixel at top left on black
   await page.locator('.sc-nav-button[data-page="menu"]').click();
   const tile=page.locator('[data-page="workflows"]');
   assert.equal(await tile.getAttribute('data-menu-cell'),'3:5');
-  await tile.click();await page.locator('[data-page="cdek"]').click();
+  await tile.click();await page.locator('[data-page="cdek"]').click();await click('go0');
   for(let i=1;i<=5;i++)await get('a'+i).fill(i===2?'000100000':'0');
   assert.equal(await get('a2').inputValue(),'000100000');
   await click('setup');await confirm();

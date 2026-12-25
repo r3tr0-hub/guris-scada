@@ -1,0 +1,114 @@
+/* Host-level tests. Replace the OS process boundary with scripted replies.
+   Use actual SQLite files, all workflow gates and the production parser. */
+#include "../src/app.h"
+#include "../src/cdek_host.h"
+#include <assert.h>
+
+static int uploads,selections,reads,mode,remaining=10;
+enum { NORMAL,NO_REPLY,WRONG_LIMIT,LOST_ADS,BAD_FILE };
+static int fake_device(const char *exe,const char *action,char *dst,size_t cap,unsigned timeout){
+    assert(!strcmp(exe,"videojet/Videojet")&&timeout>0);
+    int uploading=!strcmp(action,"testupload 192.0.2.44 CDEK_code128_AUTO 12");
+    int selecting=!strcmp(action,"testselect 192.0.2.44 CDEK_code128_AUTO 12");
+    if(uploading){
+        ++uploads;
+        assert(cdl_test(&wf.l,"SELECT state='upload_unknown' FROM wf_trials WHERE closed IS NULL"));
+    }else if(selecting){
+        ++selections;
+        assert(cdl_test(&wf.l,"SELECT state='unknown' FROM wf_trials WHERE closed IS NULL"));
+    }else{
+        assert(!strcmp(action,"status 192.0.2.44"));reads++;
+    }
+    assert(sqlite3_get_autocommit(wf.l.db));
+    if(mode==NO_REPLY)return wf_error("no confirmation");
+    if(mode==LOST_ADS)app.connected=0;
+    snprintf(dst,cap,"{\"ok\":true,\"selectedAt\":\"X\",\"job\":\"" WF_TEST_JOB "\",\"product\":12,"
+        "\"supplier\":16,\"testVerified\":true,\"fieldsSent\":true,\"fileVerified\":%s,\"remaining\":%d}",
+        mode==BAD_FILE?"false":"true",mode==WRONG_LIMIT?11:remaining);
+    return 1;
+}
+#define wf_child fake_device
+#include "../src/http.h"
+#undef wf_child
+static int action(const char *body,int engineer){
+    Pair p[24];int n=json_pairs(body,p,24);assert(n>0);
+    return wf_action(p,n,engineer);
+}
+static int trial(const char *kind,int id,int confirmed,int verified,int engineer){
+    char request[512];
+    snprintf(request,sizeof(request),"{\"action\":\"test%s\",\"format\":2,\"ip\":\"192.0.2.44\","
+        "\"confirmed\":%d,\"verified\":%d,\"testId\":%d}",kind,confirmed,verified,id);
+    return action(request,engineer);
+}
+static void stopped(void){
+    app.connected=1;app.ads_status=5;
+    app.fields[F_STATE]=(Reading){.value=5,.quality=1,.observed=now_ms()};
+    app.fields[F_AUTO]=(Reading){.value=0,.quality=1,.observed=now_ms()};
+}
+static void restart(void){
+    cdl_shutdown(&wf.l);
+    memset(&wf,0,sizeof wf);
+    assert(cdl_init(&wf.l)&&wf_init_tables());
+}
+static void state(int id,const char *phase){
+    WfTrial t;
+    assert(wf_trial_get(&t)&&t.id==id&&!strcmp(t.state,phase));
+}
+#define DO(op,num) trial(op,num,1,1,1)
+int main(int argc,char **argv){
+    assert(argc==2&&chdir(argv[1])==0&&getcwd(app.base,sizeof(app.base)));
+    assert(make_dir("local")&&make_dir("local/cdek"));mutex_init(&app.mutex);
+    /* Upgrade a real 0.1.35-shaped ledger before setup. */
+    assert(cdl_init(&wf.l)&&wf_init_tables());
+    assert(cdl_exec(&wf.l,"DROP TABLE wf_trials"));
+    restart();state(0,"idle");
+    assert(!DO("upload",0));
+    stopped();
+    assert(!trial("upload",0,1,1,0)&&!trial("upload",0,0,1,1));
+    app.fields[F_AUTO].value=1;assert(!DO("upload",0));
+    stopped();app.fields[F_STATE].observed-=2000;assert(!DO("upload",0));
+    stopped();assert(!DO("select",0)&&!uploads&&!selections);
+    assert(DO("upload",0));state(1,"uploaded");
+    assert(!DO("upload",0)&&!DO("upload",1)&&!DO("select",2));
+    assert(!trial("select",1,1,0,1)&&!trial("select",1,1,1,0));
+    assert(!action("{\"action\":\"testselect\",\"testId\":1,\"ip\":\"192.0.2.45\",\"format\":2,\"confirmed\":1,\"verified\":1}",1));
+    assert(!action("{\"action\":\"testselect\",\"testId\":1,\"ip\":\"192.0.2.44\",\"format\":3,\"confirmed\":1,\"verified\":1}",1));
+    assert(!action("{\"action\":\"setup\",\"a1\":0,\"a2\":0,\"a3\":0,\"a4\":0,\"a5\":0}",1));
+    assert(!selections&&uploads==1);
+    assert(DO("select",1));state(1,"selected");
+    assert(!DO("select",1)&&!trial("finish",1,1,0,1));
+    assert(!action("{\"action\":\"export\",\"id\":1,\"format\":2}",1));
+    assert(!action("{\"action\":\"arm\",\"id\":1,\"format\":2}",1));
+    restart();state(1,"selected");
+    assert(!DO("select",1)&&selections==1&&wf.vjson[0]==0);
+    for(remaining=10;remaining>=0;--remaining){
+        assert(DO("status",1)&&wf_json_num(wf.vjson,"$.remaining")==remaining);
+    }
+    remaining=10;
+    assert(reads==11&&selections==1);
+    stopped();assert(DO("finish",1));state(0,"idle");
+    assert(cdl_test(&wf.l,"SELECT NOT initialized FROM meta"));
+    assert(cdl_test(&wf.l,"SELECT count(*)=0 FROM jobs"));
+    assert(action("{\"action\":\"setup\",\"a1\":0,\"a2\":100000,\"a3\":0,\"a4\":0,\"a5\":0}",1));
+    for(int id=2;id<=4;id++){
+        stopped();mode=NORMAL;assert(DO("upload",0));
+        mode=id==2?NO_REPLY:id==3?WRONG_LIMIT:LOST_ADS;
+        assert(!DO("select",id));state(id,"unknown");
+        restart();stopped();state(id,"unknown");
+        assert(!DO("select",id)&&!DO("upload",0)&&selections==id);
+        assert(!action("{\"action\":\"open\",\"format\":2,\"operatorId\":1,\"first\":100000}",1));
+        assert(DO("finish",id));state(0,"idle");
+    }
+    mode=BAD_FILE;
+    assert(!DO("upload",0));restart();state(5,"upload_unknown");
+    assert(!DO("select",5)&&DO("finish",5));
+    assert(cdl_test(&wf.l,"SELECT count(*)=5 FROM wf_trials WHERE closed IS NOT NULL"));
+    assert(cdl_test(&wf.l,"SELECT next=100000 FROM formats WHERE format=2"));
+    assert(cdl_test(&wf.l,"SELECT count(*)=0 FROM wf_boxes"));
+    assert(action("{\"action\":\"open\",\"format\":2,\"operatorId\":1,\"first\":100000}",1));
+    stopped();assert(!DO("upload",0)&&uploads==5&&selections==4);
+    CdekJob j={0};assert(cdl_active(&wf.l,&j)&&j.first==100000&&j.last==199999);
+    cdl_shutdown(&wf.l);
+    puts("PASS: isolated 10-print trial, stopped guards, lost ACK/ADS, stale selection, no replay, USB unchanged");
+    return 0;
+}

@@ -15,7 +15,85 @@ static void fallback_fixture(VjParams *p) {
     assert(param(p,"Imaging/CLARiTY Data File/Exhausted","0"));
     assert(param(p,"Imaging/CLARiTY Data File/Load","\\Hard Disk/CLARiTY Data File.txt"));
 }
+static void check_test_run(void) {
+    char xml[256];
+    assert(!make_selection(xml,sizeof xml,VJ_TEST_JOB,"12"));
+    assert(!make_selection(xml,sizeof xml,"cdek_CODE128_auto","15"));
+    assert(!make_test_selection(xml,sizeof xml,"CDEK_code128","12"));
+    assert(!make_test_selection(xml,sizeof xml,VJ_TEST_JOB,"16"));
+    assert(!make_test_selection(xml,sizeof xml,VJ_TEST_JOB,"00"));
+    assert(!make_test_selection(xml,10,VJ_TEST_JOB,"12"));
+    assert(make_test_selection(xml,sizeof xml,VJ_TEST_JOB,"12"));
+    assert(!strcmp(xml,"<ImageData ReferenceCiff=\"CDEK_code128_AUTO\"><Field Name=\"2\">12</Field>"
+        "<Field Name=\"4\">16</Field><Field Name=\"5-1-1\">000000001</Field></ImageData>"));
+    assert(VJ_PRODLIMIT==1 && VJ_TEST_LIMIT==10);
+    VjParams p;
+    reset_params(&p);
+    assert(param(&p,"Imaging/Job",VJ_TEST_JOB));
+    assert(param(&p,"Imaging/UserFields/2-1/Value","12"));
+    assert(param(&p,"Imaging/UserFields/4-1/Value","16"));
+    assert(param(&p,"Imaging/Line Selection/EnableLineSelection","0"));
+    assert(!test_queue_clear(&p));
+    assert(param(&p,"Imaging/UpdateQueue/QueueEmpty","1") && !test_queue_clear(&p));
+    assert(param(&p,"Imaging/UpdateQueue/QueueFull","0") && test_queue_clear(&p));
+    assert(param(&p,"Imaging/ResetPrintLimitOnStartup","1") && p.reset_limit==1);
+    VjParams queued=p;
+    queued.queue_empty=0;assert(!test_queue_clear(&queued));
+    queued.queue_empty=1;queued.queue_full=1;assert(!test_queue_clear(&queued));
+    VjInfo before={.has_state=true,.has_job=true,.has_counts=true,.flags=2,.has_allocation=true,.total=50};
+    strcpy(before.name,"Demo");strcpy(before.selected,"1.0");
+    VjInfo now=before;
+    strcpy(now.name,VJ_TEST_JOB);strcpy(now.selected,"1.1");
+    now.remaining=10;now.job_flags=VJ_PRODLIMIT;
+    assert(test_started(&before,&now,&p,12));
+    assert(param(&p,"Imaging/UserFields/5-1-1/Value","000000001"));
+    assert(param(&p,"Imaging/UserFields/5-1-1/Type","5"));
+    assert(test_started(&before,&now,&p,12));
+    assert(!test_started(&before,&now,&p,13));
+    assert(!test_started(&now,&now,&p,12));
+    assert(!ready(&now,&p) && !data_loaded(&p));
+    VjParams stale;
+    reset_params(&stale);fallback_fixture(&stale);strcpy(stale.job,VJ_TEST_JOB);
+    assert(data_loaded(&stale) && !ready(&now,&stale));
+    assert(!test_started(&before,&now,&stale,12));
+    assert(!changing_format(&now,&stale,13));
+    assert(test_can_replace(&before));
+    assert(!test_can_replace(&now));
+    VjInfo bad=now;
+    bad.job_flags=0;
+    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad));
+    bad=now;bad.job_flags|=VJ_LINEUPDATE;
+    assert(!test_verified(&bad,&p) && !test_can_replace(&bad));
+    bad=now;bad.has_allocation=false;
+    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad));
+    bad=now;bad.remaining=11;
+    assert(!test_verified(&bad,&p) && !test_can_replace(&bad));
+    bad=now;bad.remaining=9;
+    assert(!test_started(&before,&bad,&p,12) && test_verified(&bad,&p));
+    assert(!stationary(&now,&bad) && !test_can_replace(&bad));
+    bad=now;bad.remaining=0;bad.job_flags|=VJ_EXPIRED;
+    assert(!test_started(&before,&bad,&p,12) && test_can_replace(&bad));
+    bad=now;bad.fault_type=1;
+    assert(!test_verified(&bad,&p));
+    bad=now;bad.total++;
+    assert(!test_started(&before,&bad,&p,12));
+    VjParams q=p;
+    q.line_select=true;
+    assert(!test_verified(&now,&q));
+    q=p;q.has_counter=false;
+    assert(!test_verified(&now,&q));
+    q=p;q.counter_value=2;
+    assert(!test_started(&before,&now,&q,12));
+    q=p;q.supplier=17;
+    assert(!test_verified(&now,&q));
+    for (unsigned left=10;left>0;--left) {
+        assert(now.remaining==left && test_verified(&now,&p));
+        now.total++;now.remaining--;
+    }
+    assert(test_verified(&now,&p) && test_can_replace(&now));
+}
 int main(int argc,char **argv) {
+    check_test_run();
     VjParams p;
     reset_params(&p);
     if (argc==2) {
@@ -29,6 +107,7 @@ int main(int argc,char **argv) {
             assert(param(&p,s,v));
         }
         assert(feof(f)); fclose(f);
+        printf("queue %d %d %d\n",p.queue_empty,p.queue_full,p.reset_limit);
     } else fallback_fixture(&p);
     VjInfo i={0};
     strcpy(i.name,p.job);

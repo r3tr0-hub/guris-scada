@@ -14,6 +14,7 @@
 #include <wchar.h>
 #include <limits.h>
 #include "model.h"
+#include "auto_job.h"
 #include "params.h"
 
 _Static_assert(sizeof(void*)==4,"ZBC2 must be hosted in a 32-bit process");
@@ -30,6 +31,7 @@ typedef HRESULT (WINAPI *GetDate)(void*,DATE*);
 typedef HRESULT (WINAPI *GetItem)(void*,LONG,void**);
 typedef HRESULT (WINAPI *InfoReq)(void*,SHORT,LONG*,void*,LONG*);
 typedef HRESULT (WINAPI *XmlReq)(void*,BSTR,void*,LONG*);
+typedef HRESULT (WINAPI *CiffReq)(void*,BSTR,LONG,void*,LONG*);
 typedef HRESULT (WINAPI *BmpReq)(void*,BSTR,LONG,SHORT,SHORT,SHORT,void*,LONG*);
 typedef HRESULT (WINAPI *SaveFile)(void*,BSTR);
 typedef HRESULT (WINAPI *Upload)(void*,LONG,BSTR,BSTR,void*,LONG*);
@@ -60,7 +62,7 @@ static wchar_t base[MAX_PATH],dll_path[MAX_PATH],folder[MAX_PATH],tmp_path[MAX_P
 static VjInfo observed;
 static VjParams live;
 static char error[512]="";
-static bool fields_sent=false, has_preview=false;
+static bool fields_sent=false, has_preview=false, file_verified=false;
 static bool fail(const char *text) {
     if (!*error) snprintf(error,sizeof error,"%s",text);
     return false;
@@ -86,11 +88,7 @@ static bool paths(void) {
     return true;
 }
 
-/* Return the locked file, no delete/share-write during hash and loading. */
-static HANDLE verified_dll(void) {
-    HANDLE f=CreateFileW(dll_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,NULL);
-    if (f==INVALID_HANDLE_VALUE) return f;
+static bool file_hash(HANDLE f,const char *expected) {
     BCRYPT_ALG_HANDLE alg=NULL;
     BCRYPT_HASH_HANDLE hash=NULL;
     bool ok=false;
@@ -108,11 +106,17 @@ static HANDLE verified_dll(void) {
     }
     if (BCryptFinishHash(hash,digest,sizeof digest,0)<0) goto finish;
     for (unsigned i=0;i<32;++i) snprintf(hex+i*2,3,"%02x",(unsigned)digest[i]);
-    ok=!strcmp(hex,VJ_HASH);
+    ok=!strcmp(hex,expected);
 finish:
     if (hash) BCryptDestroyHash(hash);
     if (alg) BCryptCloseAlgorithmProvider(alg,0);
-    if (!ok) { CloseHandle(f); return INVALID_HANDLE_VALUE; }
+    return ok;
+}
+/* Return the locked file, no delete/share-write during hash and loading. */
+static HANDLE verified_dll(void) {
+    HANDLE f=CreateFileW(dll_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,NULL);
+    if (f!=INVALID_HANDLE_VALUE && !file_hash(f,VJ_HASH)) { CloseHandle(f); return INVALID_HANDLE_VALUE; }
     return f;
 }
 
@@ -160,6 +164,10 @@ static bool read_tag(void *obj,VjInfo *info) {
                 SUCCEEDED(VCALL(tag,28,GetDate)(tag,&selected));
             if (ok) {
                 info->has_job=true;
+                /* JobInformationTag contains the selected job's limit and
+                   remaining allowance. Neither is the total print count. */
+                info->has_allocation=get_int(tag,20,&a) && get_int(tag,24,&b);
+                if (info->has_allocation) { info->job_flags=(uint32_t)a; info->remaining=(uint32_t)b; }
                 if (selected>0 && selected<3000000)
                     snprintf(info->selected,sizeof info->selected,"%.17g",selected);
             }
@@ -182,16 +190,22 @@ static bool read_info(void *p,VjInfo *info) {
     return info->has_state && info->has_counts && info->has_job;
 }
 
-static bool save_bmp(void *p) {
-    LONG kind,size;
-    if (!*tmp_path || !get_int(p,12,&kind) || kind!=3 || !get_int(p,16,&size) ||
+static bool check_file(void *p,bool ciff) {
+    LONG size;
+    if (!*tmp_path || !get_int(p,16,&size) ||
         size<54 || size>VJ_FILE_LIMIT) return false;
     BSTR name=SysAllocString(tmp_path);
     bool ok=name && SUCCEEDED(VCALL(p,28,SaveFile)(p,name));
     SysFreeString(name);
     if (!ok) return false;
-    HANDLE f=CreateFileW(tmp_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    HANDLE f=CreateFileW(tmp_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if (f==INVALID_HANDLE_VALUE) return false;
+    if (ciff) {
+        ok=GetFileSize(f,NULL)==(DWORD)size && file_hash(f,VJ_AUTO_HASH);
+        CloseHandle(f);
+        return ok;
+    }
     BITMAPFILEHEADER fh;
     BITMAPINFOHEADER ih;
     DWORD got;
@@ -205,7 +219,7 @@ static bool save_bmp(void *p) {
     return ok;
 }
 
-enum ReplyType { ACK=1, INFO=2, XML=4, BMP=8 };
+enum ReplyType { ACK=1, INFO=2, XML=4, BMP=8, CIFF=16 };
 typedef struct {
     LONG id;
     int seen;
@@ -285,14 +299,18 @@ static HRESULT WINAPI on_message(void *self,LONG id,REFIID iid,void *msg) {
         ok=SUCCEEDED(VCALL(obj,12,GetString)(obj,&xml)) && parse_params(xml,&params);
         SysFreeString(xml);
     } else if (obj && IsEqualIID(iid,&iid_file)) {
-        kind=BMP;
-        ok=save_bmp(obj);
+        LONG type;
+        if (get_int(obj,12,&type) && (type==1 || type==3)) {
+            kind=type==1?CIFF:BMP;
+            ok=check_file(obj,kind==CIFF);
+        }
     }
     RELEASE(obj);
     EnterCriticalSection(&mutex);
     Reply *r=lookup(id);
     if (r) {
         if (IsEqualIID(iid,&iid_missing)) strcpy(r->problem,"Принтер не нашёл файл");
+        else if (!ok && kind==CIFF) strcpy(r->problem,"Не подтверждён оригинал тестового CIFF на принтере");
         else if (!ok) strcpy(r->problem,"Не удалось проверить ответ Videojet");
         else {
             if (kind==INFO) r->info=info;
@@ -404,7 +422,21 @@ static bool preview(void) {
     has_preview=true;
     return true;
 }
-static bool upload(const wchar_t *job) {
+/* A previous upload ACK cannot establish which file is stored now. Verify
+   the bytes returned by RequestCIFFFile in the selection session as well.
+   The local filename of the response is generated here, never by the peer. */
+static bool verify_remote(BSTR name) {
+    if (!GetTempFileNameW(folder,L"vjc",0,tmp_path) || !DeleteFileW(tmp_path))
+        return fail("Нужен доступ к local/cdek для сверки CIFF");
+    LONG id=0;
+    HRESULT hr=VCALL(session,44,CiffReq)(session,name,0,&response_object,&id);
+    if (!check(hr,"RequestCIFFFile") || !wait_for(id,CIFF,8000)) return false;
+    if (!DeleteFileW(tmp_path)) return fail("Не удалось удалить временный CIFF");
+    *tmp_path=0;
+    file_verified=true;
+    return true;
+}
+static bool transfer(const wchar_t *job,bool test,bool sending) {
     wchar_t file[MAX_PATH],remote[72];
     if (wcslen(folder)+wcslen(job)+14>=COUNT(file)) return fail("Слишком длинный путь CIFF");
     wcscpy(remote,job); wcscat(remote,L".ciff");
@@ -418,30 +450,46 @@ static bool upload(const wchar_t *job) {
         (stat.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
         stat.nFileSizeHigh || !stat.nFileSizeLow || stat.nFileSizeLow>VJ_FILE_LIMIT) {
         fail("Некорректный файл CIFF");
+    } else if (test!=file_hash(f,VJ_AUTO_HASH)) {
+        fail(test?"Нет совпадения с тестовым шаблоном из комплекта SCADA":
+                  "Тестовый шаблон нельзя загружать как рабочий");
     } else {
         LONG id=0;
         BSTR source=SysAllocString(file),name=SysAllocString(remote);
         if (source && name) {
-            HRESULT hr=VCALL(session,64,Upload)(session,1,name,source,&response_object,&id);
-            ok=check(hr,"SendFile") && wait_for(id,ACK,16000);
+            ok=true;
+            if (sending) {
+                HRESULT hr=VCALL(session,64,Upload)(session,1,name,source,&response_object,&id);
+                ok=check(hr,"SendFile") && wait_for(id,ACK,16000);
+            }
+            if (ok && test) ok=verify_remote(name);
         } else fail("Нет памяти");
         SysFreeString(source); SysFreeString(name);
     }
     CloseHandle(f);
     return ok;
 }
-static bool select_job(const wchar_t *job,const char *xml,const char *expected,int product) {
+static bool select_job(const wchar_t *job,const char *xml,const char *expected,int product,bool test) {
+    VjInfo before=observed;
+    if (test && !transfer(job,true,false)) return false;
     if (!parameters()) return false;
-    if (!data_loaded(&live)) return fail("Не подтверждена готовность CLARiTY Data File");
-    if (!_stricmp(observed.name,expected) &&
+    if (test && !test_queue_clear(&live))
+        return fail("Не подтверждена пустая очередь. Активация не отправлена. Проверьте очередь на Videojet");
+    if (test && live.line_select) return fail("При выборе задания по линии тест заблокирован");
+    if (!test && !data_loaded(&live)) return fail("Не подтверждена готовность CLARiTY Data File");
+    if (!test && !_stricmp(observed.name,expected) &&
         !changing_format(&observed,&live,product))
         return fail("Задание уже активно. Повторный выбор запрещён без подтверждённой смены формата");
-    VjInfo before=observed;
     if (!information() || !stationary(&before,&observed)) return fail("Состояние изменилось до выбора задания");
+    if (test && (!file_verified || !test_can_replace(&observed)))
+        return fail("Тест отменён. Проверьте текущий тираж и очередь");
     LONG id=0;
     BSTR name=SysAllocString(job);
     if (!name) return fail("Нет памяти");
-    HRESULT hr=VCALL(session,84,SelectJob)(session,name,0,0,(SHORT)strlen(xml),(BYTE*)xml,&response_object,&id);
+    /* ZBC2 4.4.0.3 x86 slot 84: name, lJobFlags, lProductLimit, cMax in bytes.
+       No follow-up selection, fault clearing, PRN or online command. */
+    HRESULT hr=VCALL(session,84,SelectJob)(session,name,test?VJ_PRODLIMIT:0,test?VJ_TEST_LIMIT:0,
+        (SHORT)strlen(xml),(BYTE*)xml,&response_object,&id);
     SysFreeString(name);
     if (!check(hr,"SelectJob") || !wait_for(id,ACK,6000)) return false;
     fields_sent=true;
@@ -454,9 +502,15 @@ static bool select_job(const wchar_t *job,const char *xml,const char *expected,i
         if (observed.fault_type || (observed.flags&5))
             return fail("После выбора задания принтер сообщает об ошибке");
         if (!parameters()) return false;
-        if (!strcmp(live.job,observed.name) && live.product==product && live.supplier==16 &&
-            live.has_counter && data_loaded(&live)) return true;
+        if (test) {
+            VjInfo snapshot=observed;
+            if (!information() || !stationary(&snapshot,&observed))
+                return fail("Печать или смена задания во время проверки. Сверьте очередь на панели");
+            if (test_started(&before,&observed,&live,product)) return true;
+        } else if (!strcmp(live.job,observed.name) && live.product==product && live.supplier==16 &&
+                   live.has_counter && data_loaded(&live)) return true;
     } while (GetTickCount64()<until);
+    if (test) return fail("Не подтверждены тестовое задание, поля или остаток 10. Не запускайте линию, проверьте очередь");
     return fail("Выбор принят, но задание, поля или файл не подтверждены. Проверьте принтер");
 }
 
@@ -483,12 +537,30 @@ static bool verify_installation(void) {
 
 static char action[16]="";
 static bool run(int argc,wchar_t **argv) {
+    if (argc==2 && !wcscmp(argv[1],L"verifytest")) {
+        strcpy(action,"verifytest");
+        if (!verify_installation()) return false;
+        wchar_t file[MAX_PATH];
+        const wchar_t suffix[]=L"\\jobs\\CDEK_code128_AUTO.ciff";
+        if (wcslen(folder)+COUNT(suffix)>COUNT(file)) return fail("Слишком длинный путь тестового CIFF");
+        wcscpy(file,folder);wcscat(file,suffix);
+        HANDLE f=CreateFileW(file,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+        if (f==INVALID_HANDLE_VALUE) return fail("Нет CDEK_code128_AUTO.ciff в local/cdek/jobs");
+        bool ok=file_hash(f,VJ_AUTO_HASH);
+        CloseHandle(f);
+        char xml[256];
+        return (ok && make_test_selection(xml,sizeof xml,VJ_TEST_JOB,"12")) ||
+            fail("Проверьте тестовый шаблон из комплекта SCADA");
+    }
     if (argc==2 && !wcscmp(argv[1],L"verify")) {
         strcpy(action,"verify");
         return verify_installation();
     }
     if (argc<3 || !utf8(action,sizeof action,argv[1])) return fail("Ожидается операция и IPv4");
-    bool uploading=!strcmp(action,"upload"), selecting=!strcmp(action,"select");
+    bool test=!strcmp(action,"testupload") || !strcmp(action,"testselect");
+    bool uploading=!strcmp(action,"upload") || !strcmp(action,"testupload");
+    bool selecting=!strcmp(action,"select") || !strcmp(action,"testselect");
     bool reading=!strcmp(action,"status"), previewing=!strcmp(action,"preview");
     if ((!uploading && !selecting && !reading && !previewing) ||
         ((uploading||selecting)?argc!=5:argc!=3)) return fail("Неверные параметры операции");
@@ -498,7 +570,8 @@ static bool run(int argc,wchar_t **argv) {
         return fail("Укажите IPv4 принтера");
     char job[64],product[8],xml[256];
     if ((uploading || selecting) && (!utf8(job,sizeof job,argv[3]) ||
-        !utf8(product,sizeof product,argv[4]) || !make_selection(xml,sizeof xml,job,product)))
+        !utf8(product,sizeof product,argv[4]) ||
+        !(test?make_test_selection(xml,sizeof xml,job,product):make_selection(xml,sizeof xml,job,product))))
         return fail("Неверное имя CIFF или код продукта");
     if (!ids() || !paths()) return fail("Не удалось подготовить Videojet");
     if (previewing && !DeleteFileW(bmp_path) && GetLastError()!=ERROR_FILE_NOT_FOUND)
@@ -513,12 +586,23 @@ static bool run(int argc,wchar_t **argv) {
         return true;
     }
     VjInfo first=observed;
-    if (uploading && !_stricmp(observed.name,job)) return fail("Задание активно. Замена CIFF запрещена");
+    if (!test && uploading && !_stricmp(observed.name,job)) return fail("Задание активно. Замена CIFF запрещена");
     pump(1500);
     if (!information() || !stationary(&first,&observed))
         return fail("Обнаружена печать, ошибка или смена задания. Остановите печать и проверьте Videojet");
-    if (uploading) return upload(argv[3]);
-    return select_job(argv[3],xml,job,decimal(product));
+    if ((test || (selecting && test_job(observed.name))) && !test_can_replace(&observed))
+        return fail("Проверьте на панели остаток тиража и очередь. Перед сменой завершите текущую пробу");
+    /* An exhausted test may remain selected on the panel. In that case the
+       first step checks the active file without overwriting it. */
+    if (uploading && test) {
+        VjInfo before=observed;
+        if (!parameters() || !test_queue_clear(&live))
+            return fail("Сначала проверьте очередь. Нет подтверждения, что она пуста");
+        if (!information() || !stationary(&before,&observed))
+            return fail("Состояние изменилось до загрузки. Сверьте принтер");
+    }
+    if (uploading) return transfer(argv[3],test,!(test && test_job(observed.name)));
+    return select_job(argv[3],xml,job,decimal(product),test);
 }
 static void json_text(const char *s) {
     putchar('"');
@@ -543,8 +627,17 @@ static void emit(bool ok) {
         ok?"true":"false",ok&&ready(&observed,&live)?"true":"false",
         has_preview?"true":"false",fields_sent?"true":"false");
     field("action",action); field("job",observed.name);
+    printf(",\"fileVerified\":%s,\"testActive\":%s,\"testVerified\":%s",
+        file_verified?"true":"false",test_job(observed.name)?"true":"false",
+        ok&&test_verified(&observed,&live)?"true":"false");
     field("selectedAt",observed.selected); field("fault",observed.fault);
     number("flags",observed.has_state,observed.flags);
+    number("jobFlags",observed.has_allocation,observed.job_flags);
+    number("remaining",observed.has_allocation && observed.remaining<=INT_MAX,observed.remaining);
+    number("counterValue",live.counter_value>=0,live.counter_value);
+    number("queueEmpty",live.queue_empty>=0 && live.queue_empty<=1,live.queue_empty);
+    number("queueFull",live.queue_full>=0 && live.queue_full<=1,live.queue_full);
+    number("resetLimitOnStartup",live.reset_limit>=0 && live.reset_limit<=1,live.reset_limit);
     number("faultType",observed.has_state,(uint16_t)observed.fault_type);
     number("batch",observed.has_counts,observed.batch);
     number("total",observed.has_counts,observed.total);
