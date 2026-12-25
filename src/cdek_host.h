@@ -44,7 +44,7 @@ static WfState wf;
 #define WF_TEST_JOB "CDEK_code128_AUTO"
 #define WF_TEST_FIRST 12345
 static int wf_test_name(const char *s){
-    return s&&!sqlite3_stricmp(s,WF_TEST_JOB);
+    return s&&(!sqlite3_stricmp(s,WF_TEST_JOB)||!sqlite3_stricmp(s,WF_TEST_JOB ".ciff"));
 }
 static int wf_error(const char *msg){
     wf.ok=0;copy_s(wf.message,sizeof(wf.message),msg);return 0;
@@ -94,7 +94,7 @@ static int wf_child(const char *exe,const char *args,char *out,size_t cap,unsign
     out[0]=0;
 #ifdef _WIN32
     int trial=!strcmp(exe,"videojet/Videojet")&&
-        (!strncmp(args,"testselect ",11)||!strncmp(args,"testupload ",11));
+        (!strncmp(args,"testselect ",11)||!strncmp(args,"testupload ",11)||!strncmp(args,"testverify ",11));
     if(trial&&!wf_machine_stopped())return wf_error("Для испытания требуется остановленная КП4.");
     char utf[2600];wchar_t file[2600],cmd[3500],dir[2200],argv[512];
     snprintf(utf,sizeof(utf),"%s/workflows/%s.exe",app.base,exe);

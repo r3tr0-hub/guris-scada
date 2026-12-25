@@ -11,7 +11,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     const pick=(id,title,list,selected)=>`<label>${esc(title)}<select name="${id}">${list.map(([k,v])=>`<option value="${esc(k)}" ${String(k)===String(selected)?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`;
     const trialFirst=12345,trialCode=(f,n)=>`[T1${f}]16${pad(n)}`;
     const fmts=[1,2,3,4,5].map(x=>[x,`А${x}  ·  [P1${x}]`]),tabs=['1. Задание и USB','2. Videojet','4. Упаковка','3. Этикетка','Журнал','База'];
-    let testIp='',testView='',active=false,tab=7,fmt=2,data,rev=-1,fetching=false,sending=false,role,wait=false,interval,selectedOp,renderKey='',dialog;
+    let testIp='',testView='',active=false,tab=7,fmt=2,data,rev=-1,fetching=false,sending=false,role,wait=false,interval,selectedOp,renderKey='',dialog,pendingText='';
     const name=k=>el(`[name="${k}"]`), val=k=>name(k)?.value.trim()??'';
     const p=()=>data.profiles[fmt-1], j=()=>data.ledger.active;
     const stateName=x=>({ok:'TXT проверен',pending:'Ожидает записи',writing:'Запись на USB',failed:'Ошибка записи'})[x]||'—';
@@ -154,7 +154,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     function trialPage(l,a,q){
         const t=data.test,locked=!!t.id,ip=locked?t.ip:testIp||q.ip;
         const idle=t.state==='idle',loaded=t.state==='uploaded',selected=t.state==='selected';
-        const uncertain=!idle&&!loaded&&!selected;
+        const pendingFile=t.state==='upload_unknown',uncertain=!idle&&!loaded&&!selected&&!pendingFile;
         const v=(locked||testView===ip)&&data.videoIp===ip?data.video:null;
         const legacy=t.first!==trialFirst;
         const valid=selected&&!legacy&&v?.testVerified&&v.testPrefix===true&&
@@ -164,15 +164,18 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             v.product===10+fmt&&v.supplier===16&&Number.isInteger(v.remaining)&&v.remaining>=0&&v.remaining<=10;
         const first=trialCode(fmt,t.first),last=trialCode(fmt,t.first+9);
         const codes=`<div class="wf-codes"><span>Первый</span><strong>${first}</strong><span>Десятый</span><strong>${last}</strong></div>`;
-        const title=legacy?'Проба из прошлой версии':idle?'Подготовка принтера':loaded?'Активация задания':selected?'Контроль тиража':'Нужна сверка на принтере';
+        const title=legacy?'Проба из прошлой версии':idle?'Подготовка принтера':pendingFile?'Проверьте файл на принтере':
+            loaded?'Активация задания':selected?'Контроль тиража':'Нужна сверка на принтере';
         const details=locked?row(`<strong>А${fmt}</strong><span>${esc(t.ip)}</span>`):
             row(pick('format','Формат',fmts.map(([f])=>[f,`А${f} · [T1${f}]`]),fmt),inp('testip','IP Videojet',ip,'inputmode="decimal" maxlength="15"'));
         const tools=row(btn('teststatus',selected?'Считать остаток':'Проверить связь',selected?'wf-primary':'',!role),
             btn('testpreview','Активный оттиск','',!role));
         const op=legacy?'':idle?btn('testupload','Загрузить тестовый шаблон','wf-primary',!role):
+            pendingFile&&locked?btn('testverify','Сверить файл','wf-primary',!role):
             loaded?btn('testselect','Активировать 10 отпечатков','wf-primary',!role):'';
-        const done=locked?btn('testfinish',loaded||t.state==='upload_unknown'?'Закрыть проверку':'Завершить тест','',!role):'';
+        const done=locked?btn('testfinish',loaded||pendingFile?'Закрыть проверку':'Завершить тест','',!role):'';
         const hint=!role?'Войдите как инженер.':legacy?'Не запускайте КП4. Сверьте задание и очередь на панели. Закройте прошлую пробу.':idle?'Остановите КП4. Загрузка сохранит шаблон без запуска печати.':
+            pendingFile?'Команда активации не отправлена. Остановите КП4 и нажмите «Сверить файл». SCADA прочитает AUTO без повторной загрузки.':
             loaded?'На Videojet выделите AUTO без «ОК». Проверьте образец и нажмите «Отмена». При несовместимости закройте проверку.':
             uncertain?'Не отправляйте команду повторно. Проверьте задание и очередь на панели.':
             !valid?'Не запускайте КП4. Сверьте задание, префикс [T, номер и лимит на панели. Считайте остаток.':
@@ -180,7 +183,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             'Сверьте [T и номер на панели. Подачу запускают на станке. После 10 оттисков остановите КП4.';
         return section(wrap(title,details+
             (selected&&valid?`<div class="wf-meter"><strong>Осталось ${v.remaining} из 10</strong> по последнему чтению</div><progress max="10" value="${10-v.remaining}"></progress>`:'')+
-            note(hint,legacy||uncertain||selected&&!valid?'warn':'')+(selected?tools+row(done):row(op,done)+tools)),
+            note(hint,legacy||pendingFile||uncertain||selected&&!valid?'warn':'')+(selected?tools+row(done):row(op,done)+tools)),
             wrap(esc(t.job),codes+note(!legacy&&!selected&&!uncertain?'В шаблоне стоит [P. При активации SCADA подставит [T. Вручную AUTO не запускайте.':'Образцы с буквой T отложите отдельно. Этикетки коробов отключены.')+
               (selected||uncertain?note('После перезагрузки Videojet не продолжайте тест. Лимит может сброситься.','warn'):'')+
               (v&&data.format===fmt?'<div class="wf-readback">'+note('На принтере · '+(v.job||'задание не выбрано')+(v.fault?' · '+v.fault:''),v.fault?'warn':'')+
@@ -203,7 +206,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             bar=back+'<strong>СДЭК · Code 128</strong>'+nav(4)+nav(5);
             strip='<b>КП4</b> <strong>Выберите режим</strong><span class="muted">Videojet DataFlex 6330</span>';
         }else if(trial){
-            const step=t.state==='idle'?0:t.state==='uploaded'?1:2;
+            const step=t.state==='idle'||t.state==='upload_unknown'?0:t.state==='uploaded'?1:2;
             bar=(t.id?back:btn('go7','‹ Режимы'))+['1. Загрузка','2. Активация','3. Сверка'].map((x,i)=>`<span class="wf-stage ${step===i?'wf-current':''}">${x}</span>`).join('');
             strip='<b>КП4</b> <strong class="warn">Тест · 10 пакетов</strong><span>Счётчик Videojet · Без USB</span>';
         }else{
@@ -257,12 +260,12 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         try{
             const r=await api('/api/cdek');
             if(!active||sending||r.rev<rev)return;
-            if(!r.data||r.busy){wait=!!r.busy;notify(tab===6?'Дождитесь ответа Videojet. Не запускайте КП4.':'Выполняется операция…');return;}
+            if(!r.data||r.busy){wait=!!r.busy;notify(tab===6?pendingText||'Дождитесь ответа Videojet. Не запускайте КП4.':'Выполняется операция…');return;}
             if(!active)return;
             const key=[r.rev,r.data.armed,tab===2?r.data.current:'',r.data.message,isEngineer(),tab===1?r.data.video?.dataCount:''].join('|');
             if(dialog?.open)return;
             if(data?.test?.id&&!r.data.test?.id)tab=7;
-            role=isEngineer();data=r.data;rev=r.rev;
+            role=isEngineer();data=r.data;rev=r.rev;pendingText='';
             if(wait||renderKey!==key){renderKey=key;wait=false;draw();}
         }catch(e){notify('Не удалось получить состояние. Проверьте соединение со SCADA.',true);renderKey='';}
         finally{fetching=false;}
@@ -278,7 +281,10 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
     }
     async function send(action,fields={}){
         if(sending||(wait&&action!=='pause'))return;
-        sending=true;notify(['testupload','testselect'].includes(action)?'Дождитесь подтверждения Videojet. Не запускайте КП4.':'Выполняется операция…');
+        pendingText=action==='testupload'?'Загружаем и сверяем файл на Videojet. Не запускайте КП4.':
+            action==='testverify'?'Сверяем файл на Videojet без повторной загрузки. Не запускайте КП4.':
+            action==='testselect'?'Дождитесь подтверждения Videojet. Не запускайте КП4.':'';
+        sending=true;notify(pendingText||'Выполняется операция…');
         try{await api('/api/cdek',{action,rev,format:fmt,id:j()?.id||0,...fields});wait=true;}
         catch(e){notify(e.message,true);}
         finally{sending=false;setTimeout(refresh,100);}
@@ -320,6 +326,8 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             if(!ip)return notify('Укажите IP Videojet.',true);
             testView=ip;
             if(k==='teststatus'||k==='testpreview')return send(k,args);
+            if(k==='testverify'&&t.id&&t.state==='upload_unknown'&&t.first===trialFirst)
+                return confirmAction('Сверить файл на Videojet?',who+'. КП4 должна стоять. SCADA только прочитает файл. Повторной загрузки и активации не будет.',()=>send(k,args),'','Сверить файл');
             if(k==='testupload')return confirmAction('Загрузить тестовый шаблон?',who+'. Остановите машину. Одноимённый неактивный шаблон на принтере будет заменён.',()=>send(k,args),'','Загрузить');
             if(k==='testselect'&&t.first===trialFirst)return confirmAction('Активировать тестовый тираж?',who+`. От ${trialCode(f,t.first)} до ${trialCode(f,t.first+9)}. До подачи сверьте [T, первый номер и лимит 10. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. На панели виден образец AUTO без ошибки. Очередь пуста. Образцы пойдут отдельно.','Активировать');
             if(k==='testfinish'){

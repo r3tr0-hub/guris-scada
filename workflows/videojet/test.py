@@ -93,15 +93,54 @@ def check_template(path, tmp):
             raise AssertionError("Invalid trial accepted: "+node)
     print("PASS exact CLARiSOFT copy, no overwrite, canvas, links, rollover off and prompted counter")
 
+def check_readback(exe, path, original, tmp):
+    def accepted(raw):
+        src, dst = tmp/"incoming.bin", tmp/"normalized.bin"
+        src.write_bytes(raw)
+        pin = run(exe, src, dst).strip()
+        return pin != "reject" and hashlib.sha256(dst.read_bytes()).hexdigest() == pin
+
+    with zipfile.ZipFile(path) as archive:
+        info = archive.getinfo("AUTO-Save.bin")
+        assert info.file_size == 12086
+        raw = archive.read(info)
+    assert accepted(raw)
+    native = original.read_bytes()
+    assert accepted(native) and not accepted(native[:-2])
+    stamp = "46381.502222".encode("utf-16le")
+    assert raw.count(stamp) == 1
+    assert accepted(raw.replace(stamp, "47951.123456".encode("utf-16le")))
+    assert not accepted(raw.replace(stamp, "47951,123456".encode("utf-16le")))
+    for a,b in (("<Rollover>0", "<Rollover>1"), ("<Code128", "<Code129"),
+                ("<NoOfChars>9", "<NoOfChars>8"), ("<EndVal><![CDATA[999", "<EndVal><![CDATA[998"),
+                ('SrcFieldName="5"', 'SrcFieldName="4"'), ("<Default><![CDATA[16", "<Default><![CDATA[17"),
+                ("<Default><![CDATA[[P", "<Default><![CDATA[[T"), ("<ImageWidth>3267", "<ImageWidth>3268"),
+                ("<ClStVersionInfo>P", "<ClStVersionInfo>Q")):
+        old, new = (v.encode("utf-16le") for v in (a,b))
+        assert old in raw and not accepted(raw.replace(old,new,1)),a
+        assert old in native and not accepted(native.replace(old,new,1)),a
+    for bad in (raw[:-1], raw+b"\x00", raw[2:], raw[:-2]+b"\x00\x00"):
+        assert not accepted(bad)
+    print("PASS KP4 capture, timestamp variation, original and modified CIFF files")
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc",default="cc")
     parser.add_argument("--dll",type=Path)
     parser.add_argument("--auto-job",type=Path)
+    parser.add_argument("--readback",type=Path,help="Local KP4 AUTO_read ZIP, requires --auto-job")
     parser.add_argument("archives",type=Path,nargs="*")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as d:
         tmp=Path(d)
+        read=tmp/"test-readback"
+        run(args.cc,"-Wall","-Wextra","-Werror","-std=c11",str(BASE/"test_readback.c"),"-o",str(read))
+        run(read)
+        if args.readback:
+            if not args.auto_job:
+                parser.error("--readback requires --auto-job")
+            check_readback(read, args.readback, args.auto_job, tmp)
         exe=tmp/"test-model"
         run(args.cc,"-Wall","-Wextra","-Werror","-std=c11",str(BASE/"test_model.c"),"-o",str(exe))
         assert run(str(exe)).strip()=="ready DEMO 12 16 201"

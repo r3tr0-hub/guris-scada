@@ -23,7 +23,7 @@ const lost='Результат активации неизвестен. Пров
   assert.equal(data.ledger.active,null);
   assert.equal(data.test.state,'idle');
   const before=JSON.stringify(data.ledger);
-  let sequence=40,loseAck=false,reads=0;
+  let sequence=40,loseAck=false,reads=0,verifications=0;
   await page.route('**/api/**',async route=>{
    const r=route.request(),path=new URL(r.url()).pathname;
    if(path!=='/api/cdek'){
@@ -42,6 +42,7 @@ const lost='Результат активации неизвестен. Пров
       (action!=='teststatus'&&body.confirmed!==1)||
       (['testselect','testfinish'].includes(action)&&body.verified!==1)||
       !(action==='testupload'&&from==='idle'||
+        action==='testverify'&&from==='upload_unknown'&&data.test.first===12345&&!Object.hasOwn(body,'verified')||
         action==='testselect'&&from==='uploaded'||
         action==='teststatus'&&from==='selected'||
         action==='testfinish'&&['selected','unknown'].includes(from))){
@@ -53,6 +54,17 @@ const lost='Результат активации неизвестен. Пров
    if(action==='testupload'){
     data.test={...idle(),state:'uploaded',id:++sequence,format:2,ip};
     data.video={job:'Demo',fileVerified:true};
+    if(!loseAck){
+     data.test.state='upload_unknown';data.video=null;
+     data.ok=false;data.message='Не подтверждён оригинал тестового CIFF на принтере';
+    }
+   }else if(action==='testverify'){
+    if(++verifications===1){
+     data.ok=false;data.message='Проверка файла не удалась';
+    }else{
+     data.test.state='uploaded';
+     data.video={job:'Demo',fileVerified:true,fieldsSent:false};
+    }
    }else if(action==='testselect'){
     if(loseAck){
      data.test.state='unknown';data.ok=false;data.message=lost;data.video=null;
@@ -90,6 +102,10 @@ const lost='Результат активации неизвестен. Пров
    await available(action).tap();await dialog.waitFor();
    assert.equal(commands.length,count,'action sent before confirmation');
    const yes=dialog.locator('[data-wf="confirm"]');
+   if(action==='testverify'){
+    assert((await dialog.innerText()).includes('только прочитает файл'));
+    assert.equal(await dialog.locator('[name="verified"]').count(),0);
+   }
    if(needsCheck){
     assert(await yes.isDisabled(),'confirmation must start locked');
     if(action==='testselect')assert((await dialog.innerText()).includes('образец AUTO без ошибки'));
@@ -123,7 +139,33 @@ const lost='Результат активации неизвестен. Пров
     assert.deepEqual(commands,[]);
    }
    await confirm('testupload',false);
+   if(!loseAck){
+    await available('testverify').waitFor();
+    assert.equal(await scope.locator('.wf-current').innerText(),'1. Загрузка');
+    assert.equal(await button('testverify').innerText(),'Сверить файл');
+    assert.equal(await button('testfinish').innerText(),'Закрыть проверку');
+    assert.match(await scope.innerText(),/Команда активации не отправлена/);
+    for(const k of ['testupload','testselect'])assert(!await button(k).isVisible());
+    assert(await scope.locator('.wf-content').evaluate(e=>e.scrollHeight<=e.clientHeight+1));
+    await frame('verify');
+    await button('testverify').tap();await button('cancel').tap();
+    assert.equal(commands.length,1);
+    await confirm('testverify',false);
+    await scope.getByText('Проверка файла не удалась',{exact:true}).waitFor();
+    assert(!await button('testselect').isVisible());
+    assert(await available('testverify').isVisible());
+    // Older test layouts stay locked, even after an unsuccessful transfer.
+    data.test.first=1;model.rev++;
+    await enter();await available('testfinish').waitFor();
+    assert.match(await scope.innerText(),/Проба из прошлой версии/);
+    assert(!await button('testverify').isVisible());
+    data.test.first=12345;model.rev++;
+    await enter();await available('testverify').waitFor();
+    await confirm('testverify',false);
+   }
    await available('testselect').waitFor();
+   assert.equal(await scope.locator('.wf-current').innerText(),'2. Активация');
+   assert(!await button('testverify').isVisible());
    assert((await scope.innerText()).includes(job));
    assert((await scope.innerText()).includes('При несовместимости закройте проверку'));
    if(!loseAck)await frame('loaded');
@@ -135,6 +177,7 @@ const lost='Результат активации неизвестен. Пров
   await confirm('testselect',true);
   await available('testselect').waitFor({state:'hidden'});
   await available('testfinish').waitFor();
+  assert(!await button('testverify').isVisible());
   assert.match(await scope.innerText(),/\[T12\]16/);
   await scope.locator('progress[value="0"][max="10"]').waitFor();
   await frame('selected');
@@ -153,13 +196,13 @@ const lost='Результат активации неизвестен. Пров
   await scope.getByText(lost,{exact:true}).first().waitFor();
   await enter(); // The same trial must remain locked after a page reload.
   await available('testfinish').waitFor();await frame('uncertain');
-  for(const name of ['testupload','testselect','open','export','arm'])assert(!await available(name).isVisible(),name);
+  for(const name of ['testupload','testselect','testverify','open','export','arm'])assert(!await available(name).isVisible(),name);
   await confirm('testfinish',true);
   await page.waitForResponse(r=>r.url()===base+'/api/cdek'&&r.request().method()==='GET'&&data.test.state==='idle');
-  assert.deepEqual(commands.map(x=>x.action),['testupload','testselect','teststatus','teststatus','testfinish','testupload','testselect','testfinish']);
-  assert.deepEqual(commands.map(x=>x.testId),[0,41,41,41,41,0,42,42]);
+  assert.deepEqual(commands.map(x=>x.action),['testupload','testverify','testverify','testselect','teststatus','teststatus','testfinish','testupload','testselect','testfinish']);
+  assert.deepEqual(commands.map(x=>x.testId),[0,41,41,41,41,41,41,0,42,42]);
   assert.equal(JSON.stringify((await readHost()).data.ledger),before);
   assert.deepEqual(writes,[]);assert.deepEqual(errors,[]);
-  console.log('PASS isolated 10-print workflow, confirmations, duplicate clicks, lost ACK and reload, no USB or PLC writes');
+  console.log('PASS isolated 10-print workflow, read-only recheck, legacy lock, confirmations, duplicate clicks, lost ACK and reload, no USB or PLC writes');
  }finally{await browser.close();}
 })().catch(err=>{console.error(err);process.exitCode=1;});

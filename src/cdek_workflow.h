@@ -45,7 +45,7 @@ static int wf_export(CdekJob *j,Pair *p,int n){
 static int wf_video(const char *action,WfProfile *v){
     char args[220],output[sizeof(wf.vjson)];
     if(!wf_ip(v->ip)||!wf_ascii(v->job,1,60,2))return wf_error("Задайте IPv4 и имя задания Videojet.");
-    int test=!strcmp(action,"testupload")||!strcmp(action,"testselect");
+    int test=!strcmp(action,"testupload")||!strcmp(action,"testselect")||!strcmp(action,"testverify");
     if((!strcmp(action,"upload")||!strcmp(action,"select"))&&wf_test_name(v->job))
         return wf_error("Шаблон AUTO доступен только в режиме испытания.");
     if(test||!strcmp(action,"upload")||!strcmp(action,"select"))

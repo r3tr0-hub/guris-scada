@@ -14,7 +14,7 @@
 #include <wchar.h>
 #include <limits.h>
 #include "model.h"
-#include "auto_job.h"
+#include "auto_readback.h"
 #include "params.h"
 
 _Static_assert(sizeof(void*)==4,"ZBC2 must be hosted in a 32-bit process");
@@ -194,7 +194,49 @@ static bool read_info(void *p,VjInfo *info) {
     return info->has_state && info->has_counts && info->has_job;
 }
 
-static bool check_file(void *p,bool ciff) {
+/* Only the received CIFF is eligible for the KP4 serialization. Keep local
+   source hashing, DLL verification and BMP validation wholly separate. */
+static const char *check_ciff(void *p) {
+    LONG declared=0;
+    char remote[96];
+    if (!get_text(p,20,remote,sizeof remote) || strcmp(remote,VJ_TEST_JOB ".ciff"))
+        return "Videojet вернул другое имя CIFF. Сверьте AUTO на панели";
+    if (!get_int(p,16,&declared) || !auto_length((size_t)declared))
+        return "Неизвестный размер CIFF от Videojet. Сохраните отчёт сверки AUTO";
+    if (!*tmp_path) return "Не задан временный файл для сверки AUTO";
+    BSTR name=SysAllocString(tmp_path);
+    bool ok=name && SUCCEEDED(VCALL(p,28,SaveFile)(p,name));
+    SysFreeString(name);
+    if (!ok) return "ZBC2 не сохранила ответ CIFF в Windows. Проверьте доступ к local/cdek";
+    HANDLE f=CreateFileW(tmp_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if (f==INVALID_HANDLE_VALUE) return "Windows не открыла временный CIFF для сверки AUTO";
+    BYTE bytes[VJ_AUTO_BYTES],digest[32];
+    BY_HANDLE_FILE_INFORMATION stat;
+    DWORD got=0;
+    ok=GetFileInformationByHandle(f,&stat) &&
+        !(stat.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        !stat.nFileSizeHigh && stat.nFileSizeLow==(DWORD)declared &&
+        ReadFile(f,bytes,(DWORD)declared,&got,NULL) && got==(DWORD)declared;
+    CloseHandle(f);
+    if (!ok) return "Ошибка чтения временного CIFF или расхождение размера ответа";
+    const char *expected=auto_digest_target(bytes,got);
+    if (!expected) return "Формат CIFF от Videojet изменился. Сохраните отчёт сверки AUTO";
+    BCRYPT_ALG_HANDLE alg=NULL;
+    BCRYPT_HASH_HANDLE hash=NULL;
+    ok=BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)>=0 &&
+        BCryptCreateHash(alg,&hash,NULL,0,NULL,0,0)>=0 &&
+        BCryptHashData(hash,bytes,got,0)>=0 &&
+        BCryptFinishHash(hash,digest,sizeof digest,0)>=0;
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg,0);
+    if (!ok) return "Windows не вычислила контрольную сумму CIFF";
+    char hex[65];
+    for (unsigned i=0;i<32;++i) snprintf(hex+i*2,3,"%02x",(unsigned)digest[i]);
+    return strcmp(hex,expected) ? "Содержимое AUTO отличается от проверенного шаблона. Сохраните отчёт сверки" : NULL;
+}
+
+static bool check_bmp(void *p) {
     LONG size;
     if (!*tmp_path || !get_int(p,16,&size) ||
         size<54 || size>VJ_FILE_LIMIT) return false;
@@ -205,11 +247,6 @@ static bool check_file(void *p,bool ciff) {
     HANDLE f=CreateFileW(tmp_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if (f==INVALID_HANDLE_VALUE) return false;
-    if (ciff) {
-        ok=GetFileSize(f,NULL)==(DWORD)size && file_hash(f,VJ_AUTO_HASH);
-        CloseHandle(f);
-        return ok;
-    }
     BITMAPFILEHEADER fh;
     BITMAPINFOHEADER ih;
     DWORD got;
@@ -227,7 +264,7 @@ enum ReplyType { ACK=1, INFO=2, XML=4, BMP=8, CIFF=16 };
 typedef struct {
     LONG id;
     int seen;
-    char problem[112];
+    char problem[256];
     VjInfo info;
     VjParams params;
 } Reply;
@@ -291,6 +328,7 @@ static HRESULT WINAPI on_message(void *self,LONG id,REFIID iid,void *msg) {
     VjParams params;
     reset_params(&params);
     if (!iid || !msg) return E_POINTER;
+    const char *ciff_problem=NULL;
     int kind=0;
     bool ok=false;
     void *obj=qi(msg,iid);
@@ -306,7 +344,10 @@ static HRESULT WINAPI on_message(void *self,LONG id,REFIID iid,void *msg) {
         LONG type;
         if (get_int(obj,12,&type) && (type==1 || type==3)) {
             kind=type==1?CIFF:BMP;
-            ok=check_file(obj,kind==CIFF);
+            if (kind==CIFF) {
+                ciff_problem=check_ciff(obj);
+                ok=ciff_problem==NULL;
+            } else ok=check_bmp(obj);
         }
     }
     RELEASE(obj);
@@ -314,7 +355,7 @@ static HRESULT WINAPI on_message(void *self,LONG id,REFIID iid,void *msg) {
     Reply *r=lookup(id);
     if (r) {
         if (IsEqualIID(iid,&iid_missing)) strcpy(r->problem,"Принтер не нашёл файл");
-        else if (!ok && kind==CIFF) strcpy(r->problem,"Не подтверждён оригинал тестового CIFF на принтере");
+        else if (ciff_problem) snprintf(r->problem,sizeof r->problem,"%s",ciff_problem);
         else if (!ok) strcpy(r->problem,"Не удалось проверить ответ Videojet");
         else {
             if (kind==INFO) r->info=info;
@@ -572,18 +613,19 @@ static bool run(int argc,wchar_t **argv) {
         return verify_installation();
     }
     if (argc<3 || !utf8(action,sizeof action,argv[1])) return fail("Ожидается операция и IPv4");
-    bool test=!strcmp(action,"testupload") || !strcmp(action,"testselect");
+    bool verifying=!strcmp(action,"testverify");
+    bool test=verifying || !strcmp(action,"testupload") || !strcmp(action,"testselect");
     bool uploading=!strcmp(action,"upload") || !strcmp(action,"testupload");
     bool selecting=!strcmp(action,"select") || !strcmp(action,"testselect");
     bool reading=!strcmp(action,"status"), previewing=!strcmp(action,"preview");
-    if ((!uploading && !selecting && !reading && !previewing) ||
-        ((uploading||selecting)?argc!=5:argc!=3)) return fail("Неверные параметры операции");
+    bool has_job=uploading || selecting || verifying;
+    if ((!has_job && !reading && !previewing) || (has_job?argc!=5:argc!=3)) return fail("Неверные параметры операции");
     IN_ADDR ip;
     if (InetPtonW(AF_INET,argv[2],&ip)!=1 || ip.S_un.S_un_b.s_b1==0 ||
         ip.S_un.S_un_b.s_b1==127 || ip.S_un.S_un_b.s_b1>=224)
         return fail("Укажите IPv4 принтера");
     char job[64],product[8],xml[256];
-    if ((uploading || selecting) && (!utf8(job,sizeof job,argv[3]) ||
+    if (has_job && (!utf8(job,sizeof job,argv[3]) ||
         !utf8(product,sizeof product,argv[4]) ||
         !(test?make_test_selection(xml,sizeof xml,job,product):make_selection(xml,sizeof xml,job,product))))
         return fail("Неверное имя CIFF или код продукта");
@@ -608,14 +650,26 @@ static bool run(int argc,wchar_t **argv) {
         return fail("Проверьте на панели остаток тиража и очередь. Перед сменой завершите текущую пробу");
     /* An exhausted test may remain selected on the panel. In that case the
        first step checks the active file without overwriting it. */
-    if (uploading && test) {
+    if (verifying && (!*observed.name || test_job(observed.name)))
+        return fail("Сверьте активное задание на панели. Повторный выбор AUTO заблокирован");
+    if ((uploading || verifying) && test) {
         VjInfo before=observed;
         if (!parameters() || !test_queue_clear(&live))
             return fail("Сначала проверьте очередь. Нет подтверждения, что она пуста");
         if (!information() || !stationary(&before,&observed))
-            return fail("Состояние изменилось до загрузки. Сверьте принтер");
+            return fail("Состояние изменилось до сверки CIFF. Проверьте принтер");
+    }
+    if (verifying) {
+        VjInfo before=observed;
+        /* Read-only recovery after an upload for which selection was never
+           attempted. No fallback to a write on any failure. */
+        if (!transfer(argv[3],true,false)) return false;
+        if (!information() || !stationary(&before,&observed))
+            return fail("Состояние изменилось во время сверки CIFF. Проверьте принтер");
+        return file_verified;
     }
     if (uploading) return transfer(argv[3],test,!(test && test_job(observed.name)));
+    if (!selecting) return fail("Неизвестная операция Videojet");
     return select_job(argv[3],xml,job,decimal(product),test);
 }
 static void json_text(const char *s) {
