@@ -34,8 +34,8 @@ static void wf_trial_json(Buffer *b){
 static void wf_forget_video(void){
     wf.vjson[0]=0;wf.bmp=0;wf.format=0;wf.observedAt=0;
 }
-/* A fresh read may resolve an uncertain file transfer, never an uncertain
-   selection. A status response or a positive ACK alone is insufficient. */
+/* File verification is separate from checking an active trial. Neither
+   an ordinary status response nor a positive ACK resolves uncertainty. */
 static int wf_trial_rechecked(const char *raw){
     char action[32],job[256];
     return wf_json_num(raw,"$.ok")==1&&wf_json_val(raw,"$.action",action,sizeof action)&&
@@ -43,10 +43,16 @@ static int wf_trial_rechecked(const char *raw){
         wf_json_num(raw,"$.fieldsSent")==0&&wf_json_num(raw,"$.testActive")==0&&
         wf_json_val(raw,"$.job",job,sizeof job)&&*job&&!wf_test_name(job);
 }
-static int wf_trial_confirmed(const char *raw,int f,char *selected,int cap){
+static int wf_trial_confirmed(const char *raw,int f,int recovering,char *selected,int cap){
     char job[100],counter[10],expected[10];
     snprintf(expected,sizeof expected,"%09d",WF_TEST_FIRST);
-    return wf_json_num(raw,"$.fileVerified")==1&&wf_json_num(raw,"$.fieldsSent")==1&&
+    char action[32];
+    if(wf_json_num(raw,"$.ok")!=1||!wf_json_val(raw,"$.action",action,sizeof action)||
+       strcmp(action,recovering?"testrecover":"testselect")||wf_json_num(raw,"$.testActive")!=1||
+       wf_json_num(raw,"$.allocationTotal")!=10||wf_json_num(raw,"$.allocationPrinted")!=0||
+       wf_json_num(raw,"$.batch")!=0||wf_json_num(raw,"$.queueEmpty")!=1||
+       wf_json_num(raw,"$.queueFull")!=0)return 0;
+    return wf_json_num(raw,"$.fileVerified")==1&&wf_json_num(raw,"$.fieldsSent")==(recovering?0:1)&&
         wf_json_num(raw,"$.testPrefix")==1&&wf_json_val(raw,"$.counterText",counter,sizeof(counter))&&
         !strcmp(counter,expected)&&
         wf_json_num(raw,"$.testVerified")==1&&wf_json_num(raw,"$.remaining")==10&&
@@ -58,9 +64,10 @@ static int wf_trial_action(WfTrial t,const char *action,Pair *p,int n,int engine
                            int (*video)(const char *,WfProfile *)){
     int upload=!strcmp(action,"testupload"),selecting=!strcmp(action,"testselect");
     int finish=!strcmp(action,"testfinish"),verifying=!strcmp(action,"testverify");
+    int recovering=!strcmp(action,"testrecover");
     int status=!strcmp(action,"teststatus"),preview=!strcmp(action,"testpreview");
     if(!engineer)return wf_error("Для испытания войдите как инженер.");
-    if((!upload&&!selecting&&!verifying&&!finish&&!status&&!preview)||wf.run.armed||
+    if((!upload&&!selecting&&!verifying&&!recovering&&!finish&&!status&&!preview)||wf.run.armed||
        !cdl_test(&wf.l,"SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE line=4 AND closed IS NULL)"))
         return wf_error("Испытание доступно только без рабочего задания КП4.");
     const char *ip=pair_get(p,n,"ip");
@@ -71,14 +78,15 @@ static int wf_trial_action(WfTrial t,const char *action,Pair *p,int n,int engine
     WfProfile v={0};v.label.format=f;
     copy_s(v.ip,sizeof(v.ip),ip);copy_s(v.job,sizeof(v.job),WF_TEST_JOB);
     if(status||preview)return video(status?"status":"preview",&v);
-    if((selecting||verifying)&&t.first!=WF_TEST_FIRST)
+    if((selecting||verifying||recovering)&&t.first!=WF_TEST_FIRST)
         return wf_error("Проба из предыдущей версии. Сверьте панель и закройте запись без активации.");
     if(cdl_number(pair_get(p,n,"confirmed"))!=1)return wf_error("Подтвердите действие.");
     if((upload&&t.id)||(selecting&&(!t.id||strcmp(t.state,"uploaded")))||
+       (recovering&&(!t.id||strcmp(t.state,"unknown")||*t.selected))||
        (verifying&&(!t.id||strcmp(t.state,"upload_unknown")||*t.selected))||(finish&&!t.id))
         return wf_error("Команда недоступна на этом шаге. Проверьте панель Videojet.");
     int sent=!strcmp(t.state,"unknown")||!strcmp(t.state,"selected");
-    if((selecting||(finish&&sent))&&cdl_number(pair_get(p,n,"verified"))!=1)
+    if((selecting||recovering||(finish&&sent))&&cdl_number(pair_get(p,n,"verified"))!=1)
         return wf_error("Подтвердите проверку задания и очереди на панели принтера.");
     if((!finish||sent)&&!wf_machine_stopped())
         return wf_error("Остановите КП4. Нужна свежая связь с ПЛК и выключенный автоматический режим.");
@@ -110,13 +118,16 @@ static int wf_trial_action(WfTrial t,const char *action,Pair *p,int n,int engine
         return 1;
     }
     char selection[96]="";
-    if(upload?wf_json_num(wf.vjson,"$.fileVerified")!=1:!wf_trial_confirmed(wf.vjson,f,selection,sizeof(selection)))
+    if(upload?wf_json_num(wf.vjson,"$.fileVerified")!=1:!wf_trial_confirmed(wf.vjson,f,recovering,selection,sizeof(selection)))
         return wf_error("Нет подтверждения от принтера. Сверьте задание и очередь, повтор заблокирован.");
-    if(!cdl_exec(&wf.l,"UPDATE wf_trials SET state=%Q,selected=%Q WHERE id=%d AND closed IS NULL",
-                 upload?"uploaded":"selected",selection,t.id)||!cdl_changed(&wf.l,"Нет записи о подтверждении."))
+    if(!cdl_exec(&wf.l,"UPDATE wf_trials SET state=%Q,selected=%Q WHERE id=%d AND format=%d AND ip=%Q "
+                 "AND start_serial=%d AND state=%Q AND selected='' AND closed IS NULL",
+                 upload?"uploaded":"selected",selection,t.id,f,ip,WF_TEST_FIRST,upload?"upload_unknown":"unknown")||
+       !cdl_changed(&wf.l,"Нет записи о подтверждении."))
         return wf_error(wf.l.error);
     copy_s(wf.message,sizeof(wf.message),upload?
         "Файл на принтере проверен. Проверьте очередь перед активацией.":
+        recovering?"Сверено без повторной активации. На Videojet выбран AUTO, подтверждён остаток 10.":
         "Videojet подтвердил [T, начальный номер и лимит 10. До подачи сверьте код на панели.");
     return 1;
 }

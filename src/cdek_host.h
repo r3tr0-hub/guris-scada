@@ -94,7 +94,8 @@ static int wf_child(const char *exe,const char *args,char *out,size_t cap,unsign
     out[0]=0;
 #ifdef _WIN32
     int trial=!strcmp(exe,"videojet/Videojet")&&
-        (!strncmp(args,"testselect ",11)||!strncmp(args,"testupload ",11)||!strncmp(args,"testverify ",11));
+        (!strncmp(args,"testselect ",11)||!strncmp(args,"testupload ",11)||
+         !strncmp(args,"testverify ",11)||!strncmp(args,"testrecover ",12));
     if(trial&&!wf_machine_stopped())return wf_error("Для испытания требуется остановленная КП4.");
     char utf[2600];wchar_t file[2600],cmd[3500],dir[2200],argv[512];
     snprintf(utf,sizeof(utf),"%s/workflows/%s.exe",app.base,exe);

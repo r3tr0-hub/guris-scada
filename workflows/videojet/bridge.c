@@ -169,8 +169,8 @@ static bool read_tag(void *obj,VjInfo *info) {
                 SUCCEEDED(VCALL(tag,28,GetDate)(tag,&selected));
             if (ok) {
                 info->has_job=true;
-                /* JobInformationTag contains the selected job's limit and
-                   remaining allowance. Neither is the total print count. */
+                /* Retain the raw tag for diagnostics and conflict checks.
+                   On KP4 it contains zeroes even for a limited job. */
                 info->has_allocation=get_int(tag,20,&a) && get_int(tag,24,&b);
                 if (info->has_allocation) { info->job_flags=(uint32_t)a; info->remaining=(uint32_t)b; }
                 if (selected>0 && selected<3000000)
@@ -305,27 +305,15 @@ static bool check_bmp(void *p) {
     return ok;
 }
 
-enum ReplyType { ACK=1, INFO=2, XML=4, BMP=8, CIFF=16 };
-typedef struct {
-    LONG id;
-    int seen;
-    char problem[256];
-    VjInfo info;
-    VjParams params;
-} Reply;
-/* Callbacks may occur before the method itself has returned the message ID.
-   IDs are matched by exact equality and replies are kept per process. */
-static Reply replies[64];
-static int next_reply;
+#include "replies.h"
+static ReplyWindow replies;
 static CRITICAL_SECTION mutex;
 static volatile LONG monitor_refs=1;
 static void *response_object, *progress_object;
-static Reply *lookup(LONG id) {
-    for (int i=0;i<next_reply;++i) if (replies[i].id==id) return &replies[i];
-    if (next_reply==(int)COUNT(replies)) return NULL;
-    Reply *r=&replies[next_reply++];
-    r->id=id;
-    return r;
+static void begin_reply(int kind) {
+    EnterCriticalSection(&mutex);
+    reply_begin(&replies,kind);
+    LeaveCriticalSection(&mutex);
 }
 static ULONG WINAPI on_add(void *self) { (void)self; return InterlockedIncrement(&monitor_refs); }
 static ULONG WINAPI on_release(void *self) { (void)self; return InterlockedDecrement(&monitor_refs); }
@@ -346,7 +334,7 @@ static HRESULT WINAPI on_progress(void *self,LONG id,double percent) {
 static HRESULT WINAPI on_error(void *self,LONG id) {
     (void)self;
     EnterCriticalSection(&mutex);
-    Reply *r=lookup(id);
+    Reply *r=reply_lookup(&replies,id);
     if (r) strcpy(r->problem,"Потеря связи с Videojet");
     LeaveCriticalSection(&mutex);
     return S_OK;
@@ -354,7 +342,7 @@ static HRESULT WINAPI on_error(void *self,LONG id) {
 static HRESULT WINAPI on_protocol(void *self,LONG id,LONG reason) {
     (void)self;
     EnterCriticalSection(&mutex);
-    Reply *r=lookup(id);
+    Reply *r=reply_lookup(&replies,id);
     if (r) snprintf(r->problem,sizeof r->problem,"Принтер отклонил запрос (код %ld)",reason);
     LeaveCriticalSection(&mutex);
     return S_OK;
@@ -362,7 +350,7 @@ static HRESULT WINAPI on_protocol(void *self,LONG id,LONG reason) {
 static HRESULT WINAPI on_ack(void *self,LONG id) {
     (void)self;
     EnterCriticalSection(&mutex);
-    Reply *r=lookup(id);
+    Reply *r=reply_lookup(&replies,id);
     if (r) r->seen|=ACK;
     LeaveCriticalSection(&mutex);
     return S_OK;
@@ -373,6 +361,17 @@ static HRESULT WINAPI on_message(void *self,LONG id,REFIID iid,void *msg) {
     VjParams params;
     reset_params(&params);
     if (!iid || !msg) return E_POINTER;
+    /* Do not call into COM while holding the mutex. Claim the payload first,
+       especially for file messages, whose Save method has side effects. */
+    EnterCriticalSection(&mutex);
+    unsigned generation=replies.generation;
+    int expected=replies.expected;
+    Reply *r=reply_lookup(&replies,id);
+    if (r && IsEqualIID(iid,&iid_missing)) strcpy(r->problem,"Принтер не нашёл файл");
+    bool accept=r && !*r->problem && !r->reading && !(r->seen & ~ACK);
+    if (accept) r->reading=true;
+    LeaveCriticalSection(&mutex);
+    if (!accept) return S_OK;
     const char *ciff_problem=NULL;
     int kind=0;
     bool ok=false;
@@ -389,19 +388,19 @@ static HRESULT WINAPI on_message(void *self,LONG id,REFIID iid,void *msg) {
         LONG type;
         if (get_int(obj,12,&type) && (type==1 || type==3)) {
             kind=type==1?CIFF:BMP;
-            if (kind==CIFF) {
+            if (kind==CIFF && expected==CIFF) {
                 ciff_problem=check_ciff(obj);
                 ok=ciff_problem==NULL;
-            } else ok=check_bmp(obj);
+            } else if (kind==BMP && expected==BMP) ok=check_bmp(obj);
         }
     }
     RELEASE(obj);
     EnterCriticalSection(&mutex);
-    Reply *r=lookup(id);
+    r=generation==replies.generation?reply_lookup(&replies,id):NULL;
     if (r) {
-        if (IsEqualIID(iid,&iid_missing)) strcpy(r->problem,"Принтер не нашёл файл");
-        else if (ciff_problem) snprintf(r->problem,sizeof r->problem,"%s",ciff_problem);
-        else if (!ok) strcpy(r->problem,"Не удалось проверить ответ Videojet");
+        r->reading=false;
+        if (ciff_problem) snprintf(r->problem,sizeof r->problem,"%s",ciff_problem);
+        else if (!ok || kind!=expected) strcpy(r->problem,"Не удалось проверить ответ Videojet");
         else {
             if (kind==INFO) r->info=info;
             if (kind==XML) r->params=params;
@@ -427,22 +426,23 @@ static void pump(DWORD ms) {
 }
 static bool wait_for(LONG id,int kind,DWORD timeout) {
     ULONGLONG until=GetTickCount64()+timeout;
-    do {
+    for (;;) {
         EnterCriticalSection(&mutex);
-        Reply *r=lookup(id);
-        bool complete=r && (kind&r->seen)!=0;
-        if (!r) fail("Превышено число ответов Videojet");
+        Reply *r=reply_bind(&replies,id,kind);
+        bool complete=reply_ready(&replies,r);
+        if (!r) fail("Не удалось сопоставить ответ Videojet с текущим запросом");
         else if (*r->problem) fail(r->problem);
         else if (complete) {
             if (kind==INFO) observed=r->info;
             if (kind==XML) live=r->params;
-        }
+        } else if (GetTickCount64()>=until)
+            fail("Истекло время ожидания Videojet. Проверьте состояние на принтере");
+        if (*error || complete) reply_end(&replies);
         LeaveCriticalSection(&mutex);
         if (*error) return false;
         if (complete) return true;
         pump(10);
-    } while (GetTickCount64()<until);
-    return fail("Истекло время ожидания Videojet. Проверьте состояние на принтере");
+    }
 }
 
 static void *session;
@@ -481,6 +481,7 @@ static bool connect_dll(const wchar_t *address) {
 }
 static bool information(void) {
     LONG tags[]={1,2,4,6,7,8},id=0;
+    begin_reply(INFO);
     HRESULT hr=VCALL(session,40,InfoReq)(session,(SHORT)COUNT(tags),tags,&response_object,&id);
     return check(hr,"RequestInformation") && wait_for(id,INFO,3500);
 }
@@ -488,6 +489,7 @@ static bool parameters(void) {
     LONG id=0;
     BSTR request=SysAllocString(L"<Params><Col id=\"Imaging\" getFlags=\"10\" getDepth=\"-1\"/></Params>");
     if (!request) return fail("Нет памяти");
+    begin_reply(XML);
     HRESULT hr=VCALL(session,112,XmlReq)(session,request,&response_object,&id);
     SysFreeString(request);
     return check(hr,"SendXML") && wait_for(id,XML,4500);
@@ -502,6 +504,7 @@ static bool preview(void) {
     BSTR name=SysAllocString(L"CurrentImage.bmp");
     if (!name) return fail("Нет памяти");
     LONG id=0;
+    begin_reply(BMP);
     HRESULT hr=VCALL(session,56,BmpReq)(session,name,0x0f,1,0,0,&response_object,&id);
     SysFreeString(name);
     if (!check(hr,"RequestBitmap") || !wait_for(id,BMP,9000) || !information()) return false;
@@ -520,6 +523,7 @@ static bool verify_remote(BSTR name) {
         return fail("Нужен доступ к local/cdek для сверки CIFF");
     LONG id=0;
     audit.requested=true;
+    begin_reply(CIFF);
     HRESULT hr=VCALL(session,44,CiffReq)(session,name,0,&response_object,&id);
     audit.request_hr=hr;
     if (!check(hr,"RequestCIFFFile") || !wait_for(id,CIFF,8000)) return false;
@@ -556,6 +560,7 @@ static bool transfer(const wchar_t *job,bool test,bool sending) {
         if (source && name) {
             ok=true;
             if (sending) {
+                begin_reply(ACK);
                 HRESULT hr=VCALL(session,64,Upload)(session,1,name,source,&response_object,&id);
                 if (test) { audit.upload_called=true; audit.upload_hr=hr; }
                 ok=check(hr,"SendFile") && wait_for(id,ACK,16000);
@@ -579,13 +584,14 @@ static bool select_job(const wchar_t *job,const char *xml,const char *expected,i
         !changing_format(&observed,&live,product))
         return fail("Задание уже активно. Повторный выбор запрещён без подтверждённой смены формата");
     if (!information() || !stationary(&before,&observed)) return fail("Состояние изменилось до выбора задания");
-    if (test && (!file_verified || !test_can_replace(&observed)))
+    if (test && (!file_verified || !test_can_replace(&observed,&live)))
         return fail("Тест отменён. Проверьте текущий тираж и очередь");
     LONG id=0;
     BSTR name=SysAllocString(job);
     if (!name) return fail("Нет памяти");
     /* ZBC2 4.4.0.3 x86 slot 84: name, lJobFlags, lProductLimit, cMax in bytes.
        No follow-up selection, fault clearing, PRN or online command. */
+    begin_reply(ACK);
     HRESULT hr=VCALL(session,84,SelectJob)(session,name,test?VJ_PRODLIMIT:0,test?VJ_TEST_LIMIT:0,
         (SHORT)strlen(xml),(BYTE*)xml,&response_object,&id);
     SysFreeString(name);
@@ -616,6 +622,26 @@ static bool select_job(const wchar_t *job,const char *xml,const char *expected,i
     return fail("Выбор принят, но задание, поля или файл не подтверждены. Проверьте принтер");
 }
 
+/* An engineer can reconcile a pending trial after checking the panel.
+   This path can only read. Require two complete, consistent observations
+   spanning the CIFF read, not a local report or an ACK from an earlier run. */
+static bool recover_test(const wchar_t *job,int product) {
+    VjInfo start=observed;
+    if (strcmp(start.name,VJ_TEST_JOB) || !*start.selected)
+        return fail("Не запускайте КП4. На принтере не подтверждён выбор AUTO");
+    for (int pass=0;pass<2;++pass) {
+        if (!parameters() || !information()) return false;
+        if (!stationary(&start,&observed))
+            return fail("Изменилось задание или счётчики. Не запускайте КП4");
+        if (!test_at_start(&observed,&live,product)) {
+            char message[sizeof error];
+            return fail(test_timeout_message(NULL,&observed,&live,product,message,sizeof message));
+        }
+        if (!pass && !transfer(job,true,false)) return false;
+    }
+    return file_verified && !fields_sent;
+}
+
 /* Local Windows acceptance check. Verify COM activation and the production XML
    reader without configuring a transport or sending any request to a device. */
 static bool verify_installation(void) {
@@ -623,6 +649,8 @@ static bool verify_installation(void) {
     BSTR fixture=SysAllocString(
         L"<?xml version=\"1.0\" encoding=\"UTF-16\"?><Params><Col id=\"\"><Col id=\"Imaging\">"
         L"<Str id=\"Job\"><![CDATA[Demo]]></Str><Col id=\"Preview\"><Str id=\"Job\">Wrong</Str></Col>"
+        L"<Num id=\"TotalPrintAllocation\">10</Num><Num id=\"PrintAllocationPrinted\">0</Num>"
+        L"<Num id=\"PrintAllocationRemaining\">10</Num>"
         L"<Col id=\"UserFields\"><Col id=\"1-1\"><Str id=\"Value\"><![CDATA[[T]]></Str></Col>"
         L"<Col id=\"2-1\"><Str id=\"Value\"><![CDATA[12]]></Str></Col>"
         L"<Col id=\"4-1\"><Str id=\"Value\">16</Str></Col><Col id=\"5-1-1\">"
@@ -632,6 +660,7 @@ static bool verify_installation(void) {
         L"<Num id=\"Progress\">100</Num><Sta id=\"Exhausted\">0</Sta></Col></Col></Col></Params>");
     VjParams sample;
     bool ok=fixture && parse_params(fixture,&sample) && data_loaded(&sample) &&
+        sample.allocation_total==10 && sample.allocation_printed==0 && sample.allocation_left==10 &&
         sample.has_counter && !strcmp(sample.job,"Demo") && sample.product==12 &&
         sample.supplier==16 && sample.count==201 && sample.test_prefix &&
         !strcmp(sample.counter_text,"000012345") && sample.counter_value==VJ_TEST_FIRST;
@@ -663,11 +692,12 @@ static bool run(int argc,wchar_t **argv) {
     }
     if (argc<3 || !utf8(action,sizeof action,argv[1])) return fail("Ожидается операция и IPv4");
     bool verifying=!strcmp(action,"testverify");
-    bool test=verifying || !strcmp(action,"testupload") || !strcmp(action,"testselect");
+    bool recovering=!strcmp(action,"testrecover");
+    bool test=recovering || verifying || !strcmp(action,"testupload") || !strcmp(action,"testselect");
     bool uploading=!strcmp(action,"upload") || !strcmp(action,"testupload");
     bool selecting=!strcmp(action,"select") || !strcmp(action,"testselect");
     bool reading=!strcmp(action,"status"), previewing=!strcmp(action,"preview");
-    bool has_job=uploading || selecting || verifying;
+    bool has_job=uploading || selecting || verifying || recovering;
     if ((!has_job && !reading && !previewing) || (has_job?argc!=5:argc!=3)) return fail("Неверные параметры операции");
     IN_ADDR ip;
     if (InetPtonW(AF_INET,argv[2],&ip)!=1 || ip.S_un.S_un_b.s_b1==0 ||
@@ -695,18 +725,19 @@ static bool run(int argc,wchar_t **argv) {
     pump(1500);
     if (!information() || !stationary(&first,&observed))
         return fail("Обнаружена печать, ошибка или смена задания. Остановите печать и проверьте Videojet");
-    if ((test || (selecting && test_job(observed.name))) && !test_can_replace(&observed))
-        return fail("Проверьте на панели остаток тиража и очередь. Перед сменой завершите текущую пробу");
+    if (recovering) return recover_test(argv[3],decimal(product));
     /* An exhausted test may remain selected on the panel. In that case the
        first step checks the active file without overwriting it. */
     if (verifying && (!*observed.name || test_job(observed.name)))
         return fail("Сверьте активное задание на панели. Повторный выбор AUTO заблокирован");
-    if ((uploading || verifying) && test) {
+    if (((uploading || verifying) && test) || (selecting && test_job(observed.name))) {
         VjInfo before=observed;
         if (!parameters() || !test_queue_clear(&live))
             return fail("Сначала проверьте очередь. Нет подтверждения, что она пуста");
         if (!information() || !stationary(&before,&observed))
             return fail("Состояние изменилось до сверки CIFF. Проверьте принтер");
+        if (!test_can_replace(&observed,&live))
+            return fail("Проверьте на панели остаток тиража и очередь. Перед сменой завершите текущую пробу");
     }
     if (verifying) {
         VjInfo before=observed;
@@ -744,7 +775,7 @@ static void report_trial_error(void) {
     SYSTEMTIME t; GetLocalTime(&t);
     char text[4096];
     int n=snprintf(text,sizeof text,
-        "\xef\xbb\xbfGuris SCADA 0.1.40 / AUTO\r\n"
+        "\xef\xbb\xbfGuris SCADA 0.1.41 / AUTO\r\n"
         "local_time=%04u-%02u-%02uT%02u:%02u:%02u\r\n"
         "action=%s active=%s flags=0x%08lx fault=%d\r\n"
         "upload.called=%d hr=0x%08lx\r\n"
@@ -757,7 +788,9 @@ static void report_trial_error(void) {
         "select.called=%d hr=0x%08lx ack=%d\r\n"
         "queue.empty=%d queue.full=%d line_select=%d\r\n"
         "product=%d supplier=%d testPrefix=%d counter=%s hasType=%d\r\n"
-        "allocation.known=%d flags=0x%08lx remaining=%lu\r\n"
+        "jobTag.read=%d flags=0x%08lx remaining=%lu\r\n"
+        "selectedAt=%s batch=%lu total=%lu imaging.jobMatches=%d counterType5=%d\r\n"
+        "imaging.allocation.total=%d printed=%d remaining=%d consistent=%d resetOnStartup=%d\r\n"
         "error=%s\r\n",
         t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,action,observed.name,
         (unsigned long)observed.flags,observed.fault_type,
@@ -770,7 +803,10 @@ static void report_trial_error(void) {
         audit.selection_called,(unsigned long)audit.select_hr,fields_sent,
         live.queue_empty,live.queue_full,live.line_select,live.product,live.supplier,live.test_prefix,
         live.counter_text,live.has_type,observed.has_allocation,(unsigned long)observed.job_flags,
-        (unsigned long)observed.remaining,error);
+        (unsigned long)observed.remaining,observed.selected,(unsigned long)observed.batch,
+        (unsigned long)observed.total,!strcmp(live.job,observed.name),live.has_counter,
+        live.allocation_total,live.allocation_printed,live.allocation_left,
+        allocation_valid(&observed,&live),live.reset_limit,error);
     bool wrote=n>0 && n<(int)sizeof text && write_ciff_report(folder,text,
         audit.exact_name ? audit.bytes:NULL,audit.actual);
     const char *suffix=wrote?". Отчёт в local/cdek/AUTO_read_last.zip":". Отчёт не записан";
@@ -789,7 +825,10 @@ static void emit(bool ok) {
     field("selectedAt",observed.selected); field("fault",observed.fault);
     number("flags",observed.has_state,observed.flags);
     number("jobFlags",observed.has_allocation,observed.job_flags);
-    number("remaining",observed.has_allocation && observed.remaining<=INT_MAX,observed.remaining);
+    bool valid=ok && allocation_valid(&observed,&live) && live.allocation_total>0;
+    number("allocationTotal",valid,(uint32_t)live.allocation_total);
+    number("allocationPrinted",valid,(uint32_t)live.allocation_printed);
+    number("remaining",valid,(uint32_t)live.allocation_left);
     number("counterValue",live.counter_value>=0,live.counter_value);
     printf(",\"testPrefix\":%s,\"counterText\":",live.test_prefix?"true":"false");
     if (*live.counter_text) json_text(live.counter_text); else printf("null");
@@ -822,7 +861,7 @@ int wmain(int argc,wchar_t **argv) {
     if (SUCCEEDED(hr)) CoUninitialize();
     if (*tmp_path) DeleteFileW(tmp_path);
     if (!ok && *folder && (!strcmp(action,"testverify") || !strcmp(action,"testupload") ||
-                           !strcmp(action,"testselect"))) {
+                           !strcmp(action,"testselect") || !strcmp(action,"testrecover"))) {
         if (!*error) fail("Нет подтверждения от Videojet");
         report_trial_error();
     }

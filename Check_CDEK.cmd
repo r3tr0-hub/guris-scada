@@ -2,7 +2,7 @@
 setlocal
 chcp 65001 >nul
 pushd "%~dp0" || exit /b 1
-echo Проверка установки SCADA 0.1.40 на этом компьютере.
+echo Проверка установки SCADA 0.1.41 на этом компьютере.
 echo Проверяются ZBC2, чтение XML и локальный файл AUTO.
 echo Связь с принтером и печать не используются.
 workflows\videojet\Videojet.exe verifytest >nul

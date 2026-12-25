@@ -23,7 +23,7 @@ const lost='Результат активации неизвестен. Пров
   assert.equal(data.ledger.active,null);
   assert.equal(data.test.state,'idle');
   const before=JSON.stringify(data.ledger);
-  let sequence=40,loseAck=false,reads=0,verifications=0;
+  let sequence=40,loseAck=false,reads=0,verifications=0,recoveries=0;
   await page.route('**/api/**',async route=>{
    const r=route.request(),path=new URL(r.url()).pathname;
    if(path!=='/api/cdek'){
@@ -40,10 +40,11 @@ const lost='Результат активации неизвестен. Пров
    if(body.rev!==model.rev||body.testId!==data.test.id||body.id!==0||
       body.ip!==ip||body.format!==2||
       (action!=='teststatus'&&body.confirmed!==1)||
-      (['testselect','testfinish'].includes(action)&&body.verified!==1)||
+      (['testselect','testfinish','testrecover'].includes(action)&&body.verified!==1)||
       !(action==='testupload'&&from==='idle'||
         action==='testverify'&&from==='upload_unknown'&&data.test.first===12345&&!Object.hasOwn(body,'verified')||
         action==='testselect'&&from==='uploaded'||
+        action==='testrecover'&&from==='unknown'&&data.test.first===12345||
         action==='teststatus'&&from==='selected'||
         action==='testfinish'&&['selected','unknown'].includes(from))){
     errors.push(body);
@@ -65,14 +66,19 @@ const lost='Результат активации неизвестен. Пров
      data.test.state='uploaded';
      data.video={job:'Demo',fileVerified:true,fieldsSent:false};
     }
-   }else if(action==='testselect'){
-    if(loseAck){
+   }else if(action==='testselect'||action==='testrecover'){
+    if(action==='testselect'&&loseAck){
      data.test.state='unknown';data.ok=false;data.message=lost;data.video=null;
      return route.abort('failed');
     }
-    data.test.state='selected';data.test.selectedAt='2026-01-02T03:04:05';
-    data.video={job,product:12,supplier:16,selectedAt:data.test.selectedAt,remaining:10,
-     testVerified:true,testPrefix:true,counterText:'000012345',fieldsSent:true,fileVerified:true,batch:0};
+    if(action==='testrecover'&&++recoveries===1){
+     data.ok=false;data.message='Не подтверждён остаток 10';
+    }else{
+     data.test.state='selected';data.test.selectedAt='2026-01-02T03:04:05';
+     data.video={job,product:12,supplier:16,selectedAt:data.test.selectedAt,remaining:10,
+      allocationTotal:10,allocationPrinted:0,testActive:true,testVerified:true,testPrefix:true,
+      counterText:'000012345',fieldsSent:action==='testselect',fileVerified:true,batch:0};
+    }
    }else if(action==='teststatus'){
     // A different activation, even for the same job, must not look like this run.
     data.video.selectedAt=++reads===1?'2026-01-02T03:04:06':data.test.selectedAt;
@@ -109,6 +115,11 @@ const lost='Результат активации неизвестен. Пров
    if(needsCheck){
     assert(await yes.isDisabled(),'confirmation must start locked');
     if(action==='testselect')assert((await dialog.innerText()).includes('образец AUTO без ошибки'));
+    if(action==='testrecover'){
+     for(const phrase of ['[T12]16000012345','0 / 10','перезагрузки','подачи','смены задания','только прочитает'])
+      assert((await dialog.innerText()).includes(phrase));
+     await frame('recover');
+    }
     await dialog.locator('[name="verified"]').check();
    }
    assert(await yes.isEnabled());
@@ -144,6 +155,7 @@ const lost='Результат активации неизвестен. Пров
     assert.equal(await scope.locator('.wf-current').innerText(),'1. Загрузка');
     assert.equal(await button('testverify').innerText(),'Сверить файл');
     assert.equal(await button('testfinish').innerText(),'Закрыть проверку');
+    assert(!await button('testrecover').isVisible());
     assert.match(await scope.innerText(),/Команда активации не отправлена/);
     for(const k of ['testupload','testselect'])assert(!await button(k).isVisible());
     assert(await scope.locator('.wf-content').evaluate(e=>e.scrollHeight<=e.clientHeight+1));
@@ -197,10 +209,27 @@ const lost='Результат активации неизвестен. Пров
   await enter(); // The same trial must remain locked after a page reload.
   await available('testfinish').waitFor();await frame('uncertain');
   for(const name of ['testupload','testselect','testverify','open','export','arm'])assert(!await available(name).isVisible(),name);
+  assert.equal(await button('testrecover').innerText(),'Сверить активное');
+  assert(await scope.locator('.wf-content').evaluate(e=>e.scrollHeight<=e.clientHeight+1));
+  await button('testrecover').tap();await button('cancel').tap();
+  assert.equal(commands.length,9);
+  data.test.first=1;model.rev++;
+  await enter();await available('testfinish').waitFor();
+  assert(!await button('testrecover').isVisible());
+  data.test.first=12345;model.rev++;
+  await enter();await available('testrecover').waitFor();
+  await confirm('testrecover',true);
+  await scope.getByText('Не подтверждён остаток 10',{exact:true}).waitFor();
+  for(const name of ['testupload','testselect','testverify'])assert(!await available(name).isVisible());
+  assert(!await scope.locator('progress').isVisible());
+  await confirm('testrecover',true);
+  await scope.locator('progress[value="0"][max="10"]').waitFor();
+  assert(!await button('testrecover').isVisible());
+  assert.equal(data.video.fieldsSent,false);
   await confirm('testfinish',true);
   await page.waitForResponse(r=>r.url()===base+'/api/cdek'&&r.request().method()==='GET'&&data.test.state==='idle');
-  assert.deepEqual(commands.map(x=>x.action),['testupload','testverify','testverify','testselect','teststatus','teststatus','testfinish','testupload','testselect','testfinish']);
-  assert.deepEqual(commands.map(x=>x.testId),[0,41,41,41,41,41,41,0,42,42]);
+  assert.deepEqual(commands.map(x=>x.action),['testupload','testverify','testverify','testselect','teststatus','teststatus','testfinish','testupload','testselect','testrecover','testrecover','testfinish']);
+  assert.deepEqual(commands.map(x=>x.testId),[0,41,41,41,41,41,41,0,42,42,42,42]);
   assert.equal(JSON.stringify((await readHost()).data.ledger),before);
   assert.deepEqual(writes,[]);assert.deepEqual(errors,[]);
   console.log('PASS isolated 10-print workflow, read-only recheck, legacy lock, confirmations, duplicate clicks, lost ACK and reload, no USB or PLC writes');

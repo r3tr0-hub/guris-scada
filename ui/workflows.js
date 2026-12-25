@@ -155,6 +155,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         const t=data.test,locked=!!t.id,ip=locked?t.ip:testIp||q.ip;
         const idle=t.state==='idle',loaded=t.state==='uploaded',selected=t.state==='selected';
         const pendingFile=t.state==='upload_unknown',uncertain=!idle&&!loaded&&!selected&&!pendingFile;
+        const recoverable=locked&&t.state==='unknown'&&!t.selectedAt&&t.first===trialFirst;
         const v=(locked||testView===ip)&&data.videoIp===ip?data.video:null;
         const legacy=t.first!==trialFirst;
         const valid=selected&&!legacy&&v?.testVerified&&v.testPrefix===true&&
@@ -172,11 +173,13 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             btn('testpreview','Активный оттиск','',!role));
         const op=legacy?'':idle?btn('testupload','Загрузить тестовый шаблон','wf-primary',!role):
             pendingFile&&locked?btn('testverify','Сверить файл','wf-primary',!role):
+            recoverable?btn('testrecover','Сверить активное','wf-primary',!role):
             loaded?btn('testselect','Активировать 10 отпечатков','wf-primary',!role):'';
         const done=locked?btn('testfinish',loaded||pendingFile?'Закрыть проверку':'Завершить тест','',!role):'';
         const hint=!role?'Войдите как инженер.':legacy?'Не запускайте КП4. Сверьте задание и очередь на панели. Закройте прошлую пробу.':idle?'Остановите КП4. Загрузка сохранит шаблон без запуска печати.':
             pendingFile?'Команда активации не отправлена. Остановите КП4 и нажмите «Сверить файл». SCADA прочитает AUTO без повторной загрузки.':
             loaded?'На Videojet выделите AUTO без «ОК». Проверьте образец и нажмите «Отмена». При несовместимости закройте проверку.':
+            recoverable?'Не запускайте КП4. Если на панели AUTO и 0 / 10, сверьте активное задание без повторной активации.':
             uncertain?'Не отправляйте команду повторно. Проверьте задание и очередь на панели.':
             !valid?'Не запускайте КП4. Сверьте задание, префикс [T, номер и лимит на панели. Считайте остаток.':
             v.remaining===0?'Лимит исчерпан. Остановите КП4 и проверьте десятый пакет.':
@@ -283,6 +286,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         if(sending||(wait&&action!=='pause'))return;
         pendingText=action==='testupload'?'Загружаем и сверяем файл на Videojet. Не запускайте КП4.':
             action==='testverify'?'Сверяем файл на Videojet без повторной загрузки. Не запускайте КП4.':
+            action==='testrecover'?'Сверяем активное задание без повторной активации. Не запускайте КП4.':
             action==='testselect'?'Дождитесь подтверждения Videojet. Не запускайте КП4.':'';
         sending=true;notify(pendingText||'Выполняется операция…');
         try{await api('/api/cdek',{action,rev,format:fmt,id:j()?.id||0,...fields});wait=true;}
@@ -328,6 +332,9 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             if(k==='teststatus'||k==='testpreview')return send(k,args);
             if(k==='testverify'&&t.id&&t.state==='upload_unknown'&&t.first===trialFirst)
                 return confirmAction('Сверить файл на Videojet?',who+'. КП4 должна стоять. SCADA только прочитает файл. Повторной загрузки и активации не будет.',()=>send(k,args),'','Сверить файл');
+            if(k==='testrecover'&&t.id&&t.state==='unknown'&&!t.selectedAt&&t.first===trialFirst)
+                return confirmAction('Сверить активное задание?',who+'. SCADA только прочитает данные. Повторной активации не будет.',
+                    ()=>send(k,{...args,verified:1}),`КП4 стоит. На Videojet выбран AUTO, 0 / 10, код ${trialCode(f,t.first)}. Очередь пуста. С момента активации не было подачи, смены задания или перезагрузки принтера.`,'Сверить активное');
             if(k==='testupload')return confirmAction('Загрузить тестовый шаблон?',who+'. Остановите машину. Одноимённый неактивный шаблон на принтере будет заменён.',()=>send(k,args),'','Загрузить');
             if(k==='testselect'&&t.first===trialFirst)return confirmAction('Активировать тестовый тираж?',who+`. От ${trialCode(f,t.first)} до ${trialCode(f,t.first+9)}. До подачи сверьте [T, первый номер и лимит 10. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. На панели виден образец AUTO без ошибки. Очередь пуста. Образцы пойдут отдельно.','Активировать');
             if(k==='testfinish'){

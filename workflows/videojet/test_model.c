@@ -1,6 +1,7 @@
 /* Compile with a native C11 compiler. This never loads the vendor DLL. */
 #include "model.h"
 #include <assert.h>
+#include "test_replies.h"
 
 static void fallback_fixture(VjParams *p) {
     assert(param(p,"Imaging/Job","DEMO"));
@@ -64,6 +65,11 @@ static void check_test_run(void) {
     VjParams p;
     reset_params(&p);
     assert(param(&p,"Imaging/Job",VJ_TEST_JOB));
+    assert(param(&p,"Imaging/Preview/Allocation","10") && p.allocation_total==-1);
+    assert(param(&p,"Imaging/TotalPrintAllocation","10"));
+    assert(param(&p,"Imaging/PrintAllocationPrinted","0"));
+    assert(param(&p,"Imaging/PrintAllocationRemaining","10"));
+    assert(!param(&p,"Imaging/PrintAllocationRemaining","10"));
     assert(param(&p,"Imaging/UserFields/2-1/Value","12"));
     assert(param(&p,"Imaging/UserFields/4-1/Value","16"));
     assert(param(&p,"Imaging/Line Selection/EnableLineSelection","0"));
@@ -114,22 +120,47 @@ static void check_test_run(void) {
     assert(data_loaded(&stale) && !ready(&now,&stale));
     assert(!test_started(&before,&now,&stale,12));
     assert(!changing_format(&now,&stale,13));
-    assert(test_can_replace(&before));
-    assert(!test_can_replace(&now));
+    VjParams previous;
+    reset_params(&previous);
+    strcpy(previous.job,before.name);
+    assert(!test_can_replace(&before,&previous));
+    previous.allocation_total=previous.allocation_printed=previous.allocation_left=0;
+    assert(test_can_replace(&before,&previous));
+    previous.allocation_total=previous.allocation_left=4;
+    assert(!test_can_replace(&before,&previous));
+    assert(!test_can_replace(&now,&p));
     VjInfo bad=now;
     bad.job_flags=0;
-    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad));
+    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad,&p));
+    /* KP4 0.1.40 trace: active, tag fields 0/0. Only consistent live
+       XML may prove that ten impressions are still available. */
+    bad.remaining=0;
+    assert(test_started(&before,&bad,&p,12) && test_at_start(&bad,&p,12));
+    assert(!test_at_start(&bad,&p,14) && !test_can_replace(&bad,&p));
+    fields=p;fields.allocation_total=-1;assert(!test_verified(&bad,&fields));
+    fields=p;fields.allocation_left=-1;assert(!test_verified(&bad,&fields));
+    fields=p;fields.allocation_printed=-1;assert(!test_verified(&bad,&fields));
+    fields=p;fields.allocation_total=11;assert(!test_verified(&bad,&fields));
+    fields=p;fields.allocation_printed=1;assert(!test_verified(&bad,&fields));
+    fields=p;fields.allocation_left=0;fields.allocation_total=0;
+    assert(!test_verified(&bad,&fields) && !test_can_replace(&bad,&fields));
+    fields=p;fields.queue_empty=0;assert(!test_at_start(&bad,&fields,12));
+    bad.batch=1;assert(!test_at_start(&bad,&p,12));
     bad=now;bad.job_flags|=VJ_LINEUPDATE;
-    assert(!test_verified(&bad,&p) && !test_can_replace(&bad));
+    assert(!test_verified(&bad,&p) && !test_can_replace(&bad,&p));
     bad=now;bad.has_allocation=false;
-    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad));
+    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad,&p));
     bad=now;bad.remaining=11;
-    assert(!test_verified(&bad,&p) && !test_can_replace(&bad));
+    assert(!test_verified(&bad,&p) && !test_can_replace(&bad,&p));
     bad=now;bad.remaining=9;
-    assert(!test_started(&before,&bad,&p,12) && test_verified(&bad,&p));
-    assert(!stationary(&now,&bad) && !test_can_replace(&bad));
+    assert(!test_verified(&bad,&p)); /* tag conflicts with XML */
+    fields=p;fields.allocation_left=9;fields.allocation_printed=1;bad.batch=1;
+    assert(!test_started(&before,&bad,&fields,12) && test_verified(&bad,&fields));
+    assert(!stationary(&now,&bad) && !test_can_replace(&bad,&fields));
     bad=now;bad.remaining=0;bad.job_flags|=VJ_EXPIRED;
-    assert(!test_started(&before,&bad,&p,12) && test_can_replace(&bad));
+    assert(!test_started(&before,&bad,&p,12) && !test_can_replace(&bad,&p));
+    fields=p;fields.allocation_left=0;fields.allocation_printed=10;bad.batch=10;
+    assert(test_can_replace(&bad,&fields));
     bad=now;bad.fault_type=1;
     assert(!test_verified(&bad,&p));
     bad=now;bad.total++;
@@ -147,20 +178,24 @@ static void check_test_run(void) {
         assert(now.remaining==left && test_verified(&now,&p));
         q=p;q.test_prefix=false;assert(!test_verified(&now,&q));
         q=p;q.counter_value=12355;assert(!test_verified(&now,&q));
-        now.total++;now.remaining--;
+        VjInfo placeholder=now;
+        placeholder.job_flags=placeholder.remaining=0;
+        assert(test_verified(&placeholder,&p) && !test_can_replace(&placeholder,&p));
+        now.total++;now.remaining--;now.batch++;p.allocation_printed++;p.allocation_left--;
         if (left>1) {
             ++p.counter_value;
             snprintf(p.counter_text,sizeof p.counter_text,"%09u",12356u-left);
         }
     }
     assert(p.counter_value==12354 && !strcmp(p.counter_text,"000012354"));
-    assert(test_verified(&now,&p) && test_can_replace(&now));
+    assert(test_verified(&now,&p) && test_can_replace(&now,&p));
     p.counter_value=12355;strcpy(p.counter_text,"000012355");
     assert(test_verified(&now,&p));
     p.counter_value=12356;strcpy(p.counter_text,"000012356");
     assert(!test_verified(&now,&p));
 }
 int main(int argc,char **argv) {
+    check_replies();
     check_test_run();
     VjParams p;
     reset_params(&p);
@@ -176,6 +211,7 @@ int main(int argc,char **argv) {
         }
         assert(feof(f)); fclose(f);
         printf("queue %d %d %d\n",p.queue_empty,p.queue_full,p.reset_limit);
+        printf("allocation %d %d %d\n",p.allocation_total,p.allocation_printed,p.allocation_left);
     } else fallback_fixture(&p);
     VjInfo i={0};
     strcpy(i.name,p.job);

@@ -38,6 +38,7 @@ typedef struct {
     char job[256];
     int product, supplier, count, state, status, progress, exhausted, counter_value;
     int queue_empty, queue_full, reset_limit;
+    int allocation_total, allocation_printed, allocation_left;
     bool file, has_counter, has_type, test_prefix, line_select;
     char counter_text[10];
     unsigned seen;
@@ -47,6 +48,7 @@ static void reset_params(VjParams *p) {
     memset(p, 0, sizeof *p);
     p->product = p->supplier = p->count = p->state = p->status = p->progress = p->exhausted = -1;
     p->counter_value=p->queue_empty=p->queue_full=p->reset_limit=-1;
+    p->allocation_total=p->allocation_printed=p->allocation_left=-1;
 }
 
 static int decimal(const char *s) {
@@ -70,7 +72,8 @@ static bool param(VjParams *p, const char *path, const char *value) {
         "Imaging/UserFields/5-1-1/Type", "Imaging/UserFields/5-1-1/Value",
         "Imaging/Line Selection/EnableLineSelection",
         "Imaging/UpdateQueue/QueueEmpty", "Imaging/UpdateQueue/QueueFull",
-        "Imaging/ResetPrintLimitOnStartup", "Imaging/UserFields/1-1/Value"
+        "Imaging/ResetPrintLimitOnStartup", "Imaging/UserFields/1-1/Value",
+        "Imaging/TotalPrintAllocation", "Imaging/PrintAllocationPrinted", "Imaging/PrintAllocationRemaining"
     };
     for (unsigned i=0; i<sizeof keys/sizeof *keys; ++i) {
         if (strcmp(path,keys[i])) continue;
@@ -104,6 +107,9 @@ static bool param(VjParams *p, const char *path, const char *value) {
             case 13: p->queue_full=n; break;
             case 14: p->reset_limit=n; break;
             case 15: p->test_prefix=!strcmp(value,VJ_TEST_PREFIX); break;
+            case 16: p->allocation_total=n; break;
+            case 17: p->allocation_printed=n; break;
+            case 18: p->allocation_left=n; break;
         }
         break;
     }
@@ -142,37 +148,52 @@ static bool stationary(const VjInfo *a, const VjInfo *b) {
 static bool test_queue_clear(const VjParams *p) {
     return p->queue_empty==1 && p->queue_full==0;
 }
-static bool test_can_replace(const VjInfo *i) {
-    if (!i->has_job || !i->has_allocation || (i->job_flags&VJ_LINEUPDATE)) return false;
-    if (i->job_flags&(VJ_PRODLIMIT|VJ_EXPIRED)) return i->remaining==0;
-    return !test_job(i->name);
+/* KP4's IR_JIU reports 0/0 even with a limit on the panel. Require all
+   three live Imaging values, from one XML response for this job. Treat
+   non-placeholder tag values as a cross-check, not an alternative source.
+   Imaging/JobFlags is a different flag set from ZBC2 EJobFlags. */
+static bool allocation_valid(const VjInfo *i,const VjParams *p) {
+    if (!i->has_job || !i->has_allocation || strcmp(i->name,p->job) ||
+        p->allocation_total<0 || p->allocation_printed<0 || p->allocation_left<0 ||
+        p->allocation_printed+p->allocation_left!=p->allocation_total ||
+        (i->job_flags&VJ_LINEUPDATE)) return false;
+    if (!i->job_flags && !i->remaining) return true;
+    return (i->job_flags&VJ_PRODLIMIT) && p->allocation_total>0 &&
+        (!(i->job_flags&VJ_EXPIRED) || p->allocation_left==0) &&
+        i->remaining==(uint32_t)p->allocation_left;
 }
-/* ProductsRemaining is the printer's allocation, not the serial field,
-   an ADS reading, a DataFile position, or a count of physical good packs. */
+static bool test_can_replace(const VjInfo *i,const VjParams *p) {
+    if (!allocation_valid(i,p) || p->allocation_left!=0) return false;
+    /* A lost or reset limit on AUTO must not look like a completed test. */
+    return !test_job(i->name) || (p->allocation_total==VJ_TEST_LIMIT &&
+        p->allocation_printed==VJ_TEST_LIMIT && i->has_counts && i->batch==VJ_TEST_LIMIT);
+}
 static bool test_verified(const VjInfo *i,const VjParams *p) {
-    return i->has_job && i->has_state && i->has_counts && i->has_allocation &&
-        *i->selected && !strcmp(i->name,VJ_TEST_JOB) && !strcmp(p->job,i->name) &&
+    return i->has_state && i->has_counts && *i->selected && !strcmp(i->name,VJ_TEST_JOB) &&
         !i->fault_type && !*i->fault && !(i->flags&0x4d) && !p->line_select &&
         p->test_prefix && p->product>=11 && p->product<=15 && p->supplier==16 &&
-        p->has_type && p->has_counter && *p->counter_text &&
-        (i->job_flags&VJ_PRODLIMIT) && !(i->job_flags&VJ_LINEUPDATE) &&
-        (!(i->job_flags&VJ_EXPIRED) || i->remaining==0) && i->remaining<=VJ_TEST_LIMIT &&
+        p->has_type && p->has_counter && *p->counter_text && test_queue_clear(p) &&
+        allocation_valid(i,p) && p->allocation_total==VJ_TEST_LIMIT &&
+        i->batch==(uint32_t)p->allocation_printed &&
         /* At zero allocation, the counter can already show the next value. */
         p->counter_value>=VJ_TEST_FIRST &&
-        p->counter_value<=VJ_TEST_FIRST+VJ_TEST_LIMIT-1+(i->remaining==0) &&
-        (i->remaining!=VJ_TEST_LIMIT || p->counter_value==VJ_TEST_FIRST);
+        p->counter_value<=VJ_TEST_FIRST+VJ_TEST_LIMIT-1+(p->allocation_left==0) &&
+        (p->allocation_left!=VJ_TEST_LIMIT || p->counter_value==VJ_TEST_FIRST);
+}
+static bool test_at_start(const VjInfo *now,const VjParams *p,int product) {
+    return test_verified(now,p) && p->allocation_left==VJ_TEST_LIMIT &&
+        !(now->flags&0x30) && p->product==product;
 }
 static bool test_started(const VjInfo *before,const VjInfo *now,const VjParams *p,int product) {
-    return test_verified(now,p) && !same_selection(before,now) && now->remaining==VJ_TEST_LIMIT &&
-        !(now->flags&0x30) && now->total==before->total && p->product==product;
+    return test_at_start(now,p,product) && !same_selection(before,now) && now->total==before->total;
 }
 static bool valid_job(const char *job) {
     size_t n=strlen(job);
     if (!n || n>60) return false;
     return strspn(job,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==n;
 }
-/* Explain only the last snapshot after the existing poll deadline. If the
-   name did not switch, the field snapshot can still belong to the old job. */
+/* For read-only recovery there is no prior job to compare against. The
+   caller checks stationary() across the entire observation instead. */
 static const char *test_timeout_message(const VjInfo *before,const VjInfo *now,
                                         const VjParams *p,int product,char *buf,size_t cap) {
     if (!now->has_job || !*now->name)
@@ -180,22 +201,24 @@ static const char *test_timeout_message(const VjInfo *before,const VjInfo *now,
     if (strcmp(now->name,VJ_TEST_JOB)) {
         if (valid_job(now->name)) {
             int n=snprintf(buf,cap,"Не запускайте КП4. На принтере %s %s. Проверьте совместимость AUTO и очередь.",
-                           !strcmp(before->name,now->name)?"осталось":"выбрано",now->name);
+                           before && !strcmp(before->name,now->name)?"осталось":"выбрано",now->name);
             if (n>0 && (size_t)n<cap) return buf;
         }
         return "Не запускайте КП4. Выбор AUTO не подтверждён. Проверьте совместимость задания и очередь.";
     }
-    if (strcmp(p->job,now->name) || !*now->selected || same_selection(before,now))
+    if (strcmp(p->job,now->name) || !*now->selected || (before && same_selection(before,now)))
         return "Не запускайте КП4. Новый выбор AUTO не подтверждён. Сверьте задание и очередь.";
     if (!now->has_state || !now->has_counts || now->fault_type || *now->fault ||
-        (now->flags&0x7d) || now->total!=before->total || p->line_select)
+        (now->flags&0x7d) || (before && now->total!=before->total) || p->line_select)
         return "Не запускайте КП4. Сверьте режим принтера, ошибки и общий счётчик.";
     if (!p->test_prefix)
         return "Не запускайте КП4. В поле 1 не подтверждён тестовый префикс [T. Проверьте оттиск на панели.";
     if (p->product!=product || p->supplier!=16)
         return "Не запускайте КП4. В AUTO не подтверждён код продукта или поставщика. Сверьте поля 2 и 4.";
-    if (!now->has_allocation || !(now->job_flags&VJ_PRODLIMIT) ||
-        (now->job_flags&(VJ_LINEUPDATE|VJ_EXPIRED)) || now->remaining!=VJ_TEST_LIMIT)
+    if (!test_queue_clear(p))
+        return "Не запускайте КП4. Не подтверждена пустая очередь Videojet.";
+    if (!allocation_valid(now,p) || p->allocation_total!=VJ_TEST_LIMIT ||
+        p->allocation_left!=VJ_TEST_LIMIT || now->batch!=0)
         return "Не запускайте КП4. В AUTO не подтверждён остаток 10 из 10. Сверьте лимит и очередь.";
     if (!p->has_type || !p->has_counter)
         return "Не запускайте КП4. В поле 5 не подтверждён тип счётчика.";

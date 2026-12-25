@@ -34,7 +34,9 @@ def replay(exe, archive, tmp):
     expected=" ".join(["ready",jobs[0]["job"],*fields,str(count)])
     queue=" ".join(["queue",*(pairs.get("Imaging/"+key,"-1") for key in
             ("UpdateQueue/QueueEmpty","UpdateQueue/QueueFull","ResetPrintLimitOnStartup"))])
-    assert run(str(exe),str(rows)).splitlines()==[queue,expected]
+    allocation=" ".join(["allocation",*(pairs.get("Imaging/"+key,"-1") for key in
+            ("TotalPrintAllocation","PrintAllocationPrinted","PrintAllocationRemaining"))])
+    assert run(str(exe),str(rows)).splitlines()==[queue,allocation,expected]
     print("PASS",archive.name,"product",fields[0],"supplier",fields[1],
           "DataFile",count,"batch",counts[0]["batch_count"])
 
