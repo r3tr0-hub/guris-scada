@@ -36,9 +36,11 @@ def replay(exe, archive, tmp):
             ("UpdateQueue/QueueEmpty","UpdateQueue/QueueFull","ResetPrintLimitOnStartup"))])
     allocation=" ".join(["allocation",*(pairs.get("Imaging/"+key,"-1") for key in
             ("TotalPrintAllocation","PrintAllocationPrinted","PrintAllocationRemaining"))])
-    assert run(str(exe),str(rows)).splitlines()==[queue,allocation,expected]
+    mode=pairs.get("Imaging/TransmittedField/TriggerMode")
+    transmit="transmit "+(mode if mode in ("0","1","2") else "-1")
+    assert run(str(exe),str(rows)).splitlines()==[queue,allocation,transmit,expected]
     print("PASS",archive.name,"product",fields[0],"supplier",fields[1],
-          "DataFile",count,"batch",counts[0]["batch_count"])
+          "DataFile",count,"batch",counts[0]["batch_count"],transmit)
 
 def check_template(path, tmp):
     script=BASE.parents[1]/"tools"/"make_cdek_test_job.py"

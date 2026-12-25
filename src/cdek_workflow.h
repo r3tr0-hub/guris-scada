@@ -257,7 +257,7 @@ static void wf_publish(int done){
     if(!data){atomic_store(&wfc.busy,0);return;}
     binit(&b,data,sizeof(wfc.cache));
     bf(&b,"{\"ok\":%s,\"message\":",wf.ok?"true":"false");bj(&b,wf.message);
-    bf(&b,",\"ledger\":");
+    bf(&b,",\"syncLog\":true,\"ledger\":");
     if(!wf.online)bf(&b,"null");
     else if(!cdl_json(&wf.l,&b,wf.search,wf.offset))b.failed=1;
     bf(&b,",\"jobs\":");wf_jobs(&b);

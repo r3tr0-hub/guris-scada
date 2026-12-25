@@ -14,6 +14,7 @@ import unittest
 
 HOST = Path(__file__).resolve().parents[1] / "scada-test-host"
 API = "/api/cdek"
+SYNC_LOG = API + "/sync-log"
 STARTS = dict(a1=0, a2=100000, a3=100000, a4=0, a5=999900000)
 
 
@@ -66,7 +67,7 @@ class CdekWorkflow(unittest.TestCase):
             headers["X-SCADA-Token"] = self.token
         if self.cookie:
             headers["Cookie"] = self.cookie
-        body = None if payload is None else json.dumps(
+        body = payload if payload is None or isinstance(payload, bytes) else json.dumps(
             payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
         try:
@@ -113,6 +114,50 @@ class CdekWorkflow(unittest.TestCase):
 
     def open(self, fmt=2, first=100000):
         return self.command("open", format=fmt, first=first, operatorId=1)["ledger"]["active"]
+
+    def test_passive_sync_export_without_setup_or_workflow_changes(self):
+        self.call("/api/auth/setup", {"password": self.pin})
+        before = self.wait()
+        self.assertIs(before["data"]["syncLog"], True)
+        self.assertFalse(before["data"]["ledger"]["initialized"])
+        report = dict(kind="cdek-sync", schemaVersion=1, format=2, source="USB",
+                      samples=[{"cut": i, "value": "000100050", "note": "КП4"} for i in range(4000)])
+        content = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertGreater(len(content), 131072)
+        result = self.call(SYNC_LOG, report)
+        self.assertTrue(result["message"])
+        path = Path(result["path"])
+        self.assertTrue(path.is_absolute())
+        self.assertEqual(path.parent, self.home)
+        self.assertRegex(path.name, r"^Sync_[0-9]+_[a-f0-9]+\.json$")
+        self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(self.wait(), before)
+
+        self.command("setup", **STARTS)
+        self.open()
+        active = self.wait()
+        again = Path(self.call(SYNC_LOG, report)["path"])
+        self.assertNotEqual(path, again)
+        self.assertEqual(path.read_bytes(), again.read_bytes())
+        self.assertEqual(set(self.home.glob("Sync_*")), {path, again})
+        self.assertEqual(self.wait(), active)
+
+    def test_sync_export_requires_engineer_and_valid_document(self):
+        report = dict(kind="cdek-sync", schemaVersion=1, format=2)
+        self.call(SYNC_LOG, report, status=403)
+        self.call("/api/auth/setup", {"password": self.pin})
+        self.call(SYNC_LOG, report, status=403, token=False)
+        for bad in ({}, [], dict(report, kind="other"), dict(report, schemaVersion=True),
+                    dict(report, format="2"), dict(report, format=0), dict(report, format=6),
+                    dict(report, file="a"), dict(report, Path="../../a"), dict(report, filename="a"),
+                    b'{"kind":"cdek-sync","schemaVersion":1,"format":2,"format":3}',
+                    b'{"kind":"cdek-sync","schemaVersion":1,"format":2,"s":"\xff"}',
+                    b'{"kind":'):
+            self.call(SYNC_LOG, bad, status=422)
+        self.call(SYNC_LOG, b'{}\x00', status=400)
+        self.call("/api/auth/operator", {})
+        self.call(SYNC_LOG, report, status=403)
+        self.assertFalse(list(self.home.glob("Sync_*")))
 
     def test_auth_revision_and_format_settings(self):
         self.call(token=False, status=403)

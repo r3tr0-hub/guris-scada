@@ -80,3 +80,37 @@
  #guris-scada-demo .wf-cdek .wf-panels{grid-template-columns:minmax(0,1fr)}
  #guris-scada-demo .wf-cdek .wf-tabs:not(.wf-trial):not(.wf-home){grid-template-columns:repeat(4,1fr)}
 }
+
+/* BEGIN CDEK SYNC VIEW */
+#guris-scada-demo .wf-cdek .wf-sync-link{grid-column:1/-1;color:var(--sc-cyan);border-color:var(--sc-cyan);min-height:50px;font-size:16px;width:100%}
+#guris-scada-demo .wf-cdek .wf-tabs.cut-tabs{display:flex;align-items:center;gap:14px;font-size:19px}
+#guris-scada-demo .wf-cdek .cut-tabs button{min-width:100px}
+#guris-scada-demo .wf-cdek .cut-tabs span{margin-left:auto;color:var(--sc-muted);font-size:14px}
+#guris-scada-demo .wf-cdek .cut-strip{gap:12px;font-size:14px;padding:0}
+#guris-scada-demo .wf-cdek [data-cut][hidden]{display:none}
+#guris-scada-demo .wf-cdek .cut-strip button,#guris-scada-demo .wf-cdek .cut-body button{padding:7px 11px;min-height:39px}
+#guris-scada-demo .wf-cdek .cut-setup{max-width:950px;margin:auto;padding:20px}
+#guris-scada-demo .wf-cdek .cut-settings{display:grid;grid-template-columns:1fr 1.4fr 1.4fr 1fr;gap:16px}
+#guris-scada-demo .wf-cdek .cut-setup .cut-note{background:var(--sc-bg);padding:10px 12px;border-left:3px solid var(--sc-cyan);font-size:14px;line-height:1.55}
+#guris-scada-demo .wf-cdek .cut-setup .wf-row{margin-top:18px}
+#guris-scada-demo .wf-cdek .cut-setup button{min-height:45px;padding:9px 16px}
+#guris-scada-demo .wf-cdek .cut-body{font-variant-numeric:tabular-nums;display:flex;flex-direction:column}
+#guris-scada-demo .wf-cdek .cut-cards{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#guris-scada-demo .wf-cdek .cut-cards section{background:var(--sc-panel);border:1px solid var(--sc-line);border-radius:8px;min-width:0;overflow:hidden;padding:10px 14px}
+#guris-scada-demo .wf-cdek .cut-cards header,#guris-scada-demo .wf-cdek .cut-summary{display:flex;align-items:center;gap:12px;color:var(--sc-muted);font-size:14px}
+#guris-scada-demo .wf-cdek .cut-cards header b,#guris-scada-demo .wf-cdek .cut-summary b{color:var(--sc-text);font-size:16px}
+#guris-scada-demo .wf-cdek .cut-cards header span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:55%}
+#guris-scada-demo .wf-cdek .cut-cards header small{margin-left:auto;font-size:13px}
+#guris-scada-demo .wf-cdek .cut-cards section div{display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:6px;margin-top:8px}
+#guris-scada-demo .wf-cdek .cut-cards strong{font:600 clamp(17px,1.9vw,24px)/1.15 Consolas,monospace;color:var(--sc-text)}
+#guris-scada-demo .wf-cdek .cut-cards label:last-child strong,#guris-scada-demo .wf-cdek [data-cut-out="suggest"]{color:var(--sc-cyan)}
+#guris-scada-demo .wf-cdek .cut-summary{min-height:48px}
+#guris-scada-demo .wf-cdek .cut-summary span:last-of-type{margin-left:auto}
+#guris-scada-demo .wf-cdek .cut-packs{flex:1;min-height:96px;overflow:auto;overscroll-behavior:contain}
+#guris-scada-demo .wf-cdek .cut-packs td,#guris-scada-demo .wf-cdek .cut-packs th{padding:6px;font-size:14px}
+#guris-scada-demo .wf-cdek .cut-packs td:nth-child(2){font:600 15px Consolas,monospace;white-space:nowrap}
+#guris-scada-demo .wf-cdek .cut-packs th{background:var(--sc-panel-top);position:sticky;top:0;z-index:1;font-size:13px}
+#guris-scada-demo .wf-cdek .cut-packs td:last-child:not([colspan]){max-width:160px}
+#guris-scada-demo .wf-cdek .cut-dialog textarea{display:block;width:100%;margin-top:12px}
+#guris-scada-demo .wf-cdek .cut-dialog input{font:600 21px Consolas,monospace}
+#guris-scada-demo .wf-cdek .cut-dialog label{margin-top:16px}

@@ -37,7 +37,7 @@ typedef struct {
 typedef struct {
     char job[256];
     int product, supplier, count, state, status, progress, exhausted, counter_value;
-    int queue_empty, queue_full, reset_limit;
+    int queue_empty, queue_full, reset_limit, transmit_mode;
     int allocation_total, allocation_printed, allocation_left;
     bool file, has_counter, has_type, test_prefix, line_select;
     char counter_text[10];
@@ -48,6 +48,7 @@ static void reset_params(VjParams *p) {
     memset(p, 0, sizeof *p);
     p->product = p->supplier = p->count = p->state = p->status = p->progress = p->exhausted = -1;
     p->counter_value=p->queue_empty=p->queue_full=p->reset_limit=-1;
+    p->transmit_mode=-1;
     p->allocation_total=p->allocation_printed=p->allocation_left=-1;
 }
 
@@ -73,11 +74,17 @@ static bool param(VjParams *p, const char *path, const char *value) {
         "Imaging/Line Selection/EnableLineSelection",
         "Imaging/UpdateQueue/QueueEmpty", "Imaging/UpdateQueue/QueueFull",
         "Imaging/ResetPrintLimitOnStartup", "Imaging/UserFields/1-1/Value",
-        "Imaging/TotalPrintAllocation", "Imaging/PrintAllocationPrinted", "Imaging/PrintAllocationRemaining"
+        "Imaging/TotalPrintAllocation", "Imaging/PrintAllocationPrinted", "Imaging/PrintAllocationRemaining",
+        "Imaging/TransmittedField/TriggerMode"
     };
     for (unsigned i=0; i<sizeof keys/sizeof *keys; ++i) {
         if (strcmp(path,keys[i])) continue;
-        if ((p->seen & (1u<<i)) != 0) return false;
+        if ((p->seen & (1u<<i)) != 0) {
+            if (i!=19) return false;
+            /* An ambiguous optional diagnostic cannot veto an otherwise valid job. */
+            p->transmit_mode=-1;
+            return true;
+        }
         p->seen |= 1u<<i;
         int n=decimal(value);
         switch (i) {
@@ -110,6 +117,7 @@ static bool param(VjParams *p, const char *path, const char *value) {
             case 16: p->allocation_total=n; break;
             case 17: p->allocation_printed=n; break;
             case 18: p->allocation_left=n; break;
+            case 19: p->transmit_mode=strlen(value)==1 && n>=0 && n<=2?n:-1; break;
         }
         break;
     }

@@ -651,6 +651,7 @@ static bool verify_installation(void) {
         L"<Str id=\"Job\"><![CDATA[Demo]]></Str><Col id=\"Preview\"><Str id=\"Job\">Wrong</Str></Col>"
         L"<Num id=\"TotalPrintAllocation\">10</Num><Num id=\"PrintAllocationPrinted\">0</Num>"
         L"<Num id=\"PrintAllocationRemaining\">10</Num>"
+        L"<Col id=\"TransmittedField\"><Sta id=\"TriggerMode\">2</Sta></Col>"
         L"<Col id=\"UserFields\"><Col id=\"1-1\"><Str id=\"Value\"><![CDATA[[T]]></Str></Col>"
         L"<Col id=\"2-1\"><Str id=\"Value\"><![CDATA[12]]></Str></Col>"
         L"<Col id=\"4-1\"><Str id=\"Value\">16</Str></Col><Col id=\"5-1-1\">"
@@ -662,7 +663,7 @@ static bool verify_installation(void) {
     bool ok=fixture && parse_params(fixture,&sample) && data_loaded(&sample) &&
         sample.allocation_total==10 && sample.allocation_printed==0 && sample.allocation_left==10 &&
         sample.has_counter && !strcmp(sample.job,"Demo") && sample.product==12 &&
-        sample.supplier==16 && sample.count==201 && sample.test_prefix &&
+        sample.supplier==16 && sample.count==201 && sample.test_prefix && sample.transmit_mode==2 &&
         !strcmp(sample.counter_text,"000012345") && sample.counter_value==VJ_TEST_FIRST;
     SysFreeString(fixture);
     return ok || fail("Локальная проверка чтения параметров не пройдена");
@@ -775,7 +776,7 @@ static void report_trial_error(void) {
     SYSTEMTIME t; GetLocalTime(&t);
     char text[4096];
     int n=snprintf(text,sizeof text,
-        "\xef\xbb\xbfGuris SCADA 0.1.41 / AUTO\r\n"
+        "\xef\xbb\xbfGuris SCADA 0.1.42 / AUTO\r\n"
         "local_time=%04u-%02u-%02uT%02u:%02u:%02u\r\n"
         "action=%s active=%s flags=0x%08lx fault=%d\r\n"
         "upload.called=%d hr=0x%08lx\r\n"
@@ -835,6 +836,7 @@ static void emit(bool ok) {
     number("queueEmpty",live.queue_empty>=0 && live.queue_empty<=1,live.queue_empty);
     number("queueFull",live.queue_full>=0 && live.queue_full<=1,live.queue_full);
     number("resetLimitOnStartup",live.reset_limit>=0 && live.reset_limit<=1,live.reset_limit);
+    number("transmitMode",ok && live.transmit_mode>=0 && live.transmit_mode<=2,live.transmit_mode);
     number("faultType",observed.has_state,(uint16_t)observed.fault_type);
     number("batch",observed.has_counts,observed.batch);
     number("total",observed.has_counts,observed.total);

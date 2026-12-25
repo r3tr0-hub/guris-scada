@@ -9,7 +9,8 @@ static int header_value(const char *headers,const char *name,char *out,size_t ca
   p=strstr(p,"\r\n");
  }return found;
 }
-static char http_cookie[220];
+/* The passive sync writer sends its own response and must never see a login cookie. */
+static _Thread_local char http_cookie[220];
 static int request_engineer(const char *headers){
  char cookies[600];if(header_value(headers,"Cookie",cookies,sizeof(cookies))!=1)return 0;
  char *p=cookies;while(*p){while(*p==' '||*p==';')p++;char *end=strchr(p,';');if(end)*end=0;if(!strncmp(p,"scada_session=",14)&&auth_engineer(p+14))return 1;if(!end)break;p=end+1;}return 0;
@@ -44,7 +45,8 @@ static int connect_config(Pair *p,int n,char *reason,size_t cap){
 }
 #include "manuals.h"
 #include "cdek_workflow.h"
-static void http_client(Socket s){
+#include "cdek_sync_log.h"
+static void http_client(Socket s,int *transferred){
  http_cookie[0]=0;
  static unsigned char buffer[2105345];size_t used=0;char *end=NULL;uint64_t deadline=now_ms()+2000;
  while(used<8192&&!end){if(wait_io(s,0,300)<=0){if(now_ms()>=deadline)return;continue;}int n=recv(s,(char*)buffer+used,(int)(8192-used),0);if(n<=0)return;used+=(size_t)n;buffer[used]=0;end=strstr((char*)buffer,"\r\n\r\n");}
@@ -131,10 +133,12 @@ static void http_client(Socket s){
  }
  if(strcmp(method,"POST")||!api){http_message(s,403,"Метод не разрешён");return;}
  if(header_value(headers,"Transfer-Encoding",transfer,sizeof(transfer))!=0||header_value(headers,"Content-Length",cl,sizeof(cl))!=1){http_message(s,400,"Нужна явная длина JSON-запроса");return;}
- double length_d;if(!number_parse(cl,&length_d)||length_d<(!strncmp(route,"/api/production/save-chunk?",27)?1:2)||length_d>((!strcmp(route,"/api/production/save")||!strncmp(route,"/api/production/save-chunk?",27))?2097152:!strcmp(route,"/api/production/import")?131072:!strcmp(route,"/api/cdek")?8192:2048)||floor(length_d)!=length_d){http_message(s,400,"Некорректная длина запроса");return;}size_t length=(size_t)length_d;
+ int sync_log=!strcmp(route,"/api/cdek/sync-log");
+ double length_d;if(!number_parse(cl,&length_d)||length_d<(!strncmp(route,"/api/production/save-chunk?",27)?1:2)||length_d>((sync_log||!strcmp(route,"/api/production/save")||!strncmp(route,"/api/production/save-chunk?",27))?2097152:!strcmp(route,"/api/production/import")?131072:!strcmp(route,"/api/cdek")?8192:2048)||floor(length_d)!=length_d){http_message(s,400,"Некорректная длина запроса");return;}size_t length=(size_t)length_d;
  if(header_length+length>=sizeof(buffer)){http_message(s,400,"Запрос слишком большой");return;}
  while(used<header_length+length){if(now_ms()>=deadline||wait_io(s,0,300)<=0){if(now_ms()>=deadline)return;continue;}int n=recv(s,(char*)buffer+used,(int)(header_length+length-used),0);if(n<=0)return;used+=(size_t)n;}buffer[header_length+length]=0;
  if(memchr(buffer+header_length,0,length)){http_message(s,400,"Нулевые байты в JSON не разрешены");return;}
+ if(sync_log){*transferred=sync_log_submit(s,buffer+header_length,length,engineer);return;}
  if(!strcmp(route,"/api/cdek")){wf_post(s,(char*)buffer+header_length,engineer);return;}
  if(!strcmp(route,"/api/production/import")){char reason[300];int status=production_import((char*)buffer+header_length,engineer,reason,sizeof(reason));http_message(s,status,reason);return;}
  if(!strncmp(route,"/api/production/save-chunk?",27)){saved_upload_chunk(s,route,(char*)buffer+header_length,length,engineer);return;}
@@ -192,5 +196,13 @@ static int http_open(void){
  if(getsockname(listener,(struct sockaddr*)&a,&n))return 0;
  app.http_port=ntohs(a.sin_port);snprintf(app.url,sizeof(app.url),"http://127.0.0.1:%u/?k=%s",app.http_port,app.token);return 1;
 }
-static void http_run(void){while(!atomic_load(&app.stop)){if(wait_io(listener,0,200)<=0)continue;Socket s=accept(listener,NULL,NULL);if(s==BAD_SOCKET)continue;set_nonblocking(s);http_client(s);sock_close(s);}if(listener!=BAD_SOCKET){sock_close(listener);listener=BAD_SOCKET;}saved_upload_discard();}
+static void http_run(void){
+ while(!atomic_load(&app.stop)){
+  if(wait_io(listener,0,200)<=0)continue;
+  Socket s=accept(listener,NULL,NULL);if(s==BAD_SOCKET)continue;
+  int transferred=0;set_nonblocking(s);http_client(s,&transferred);if(!transferred)sock_close(s);
+ }
+ if(listener!=BAD_SOCKET){sock_close(listener);listener=BAD_SOCKET;}
+ saved_upload_discard();sync_log_join();
+}
 #endif

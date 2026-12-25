@@ -194,9 +194,25 @@ static void check_test_run(void) {
     p.counter_value=12356;strcpy(p.counter_text,"000012356");
     assert(!test_verified(&now,&p));
 }
+static void check_transmit_mode(void) {
+    VjParams sample;
+    const char *path="Imaging/TransmittedField/TriggerMode";
+    const char *values[]={"0","1","2","3","-1","12","01"," 2","2x","","?"};
+    for (unsigned i=0;i<sizeof values/sizeof *values;++i) {
+        reset_params(&sample);
+        fallback_fixture(&sample);
+        assert(param(&sample,"Imaging/Preview/TransmittedField/TriggerMode","1"));
+        assert(sample.transmit_mode==-1);
+        assert(param(&sample,path,values[i]));
+        assert(sample.transmit_mode==(i<3?(int)i:-1));
+        assert(param(&sample,path,"0") && sample.transmit_mode==-1);
+        assert(data_loaded(&sample));
+    }
+}
 int main(int argc,char **argv) {
     check_replies();
     check_test_run();
+    check_transmit_mode();
     VjParams p;
     reset_params(&p);
     if (argc==2) {
@@ -212,6 +228,7 @@ int main(int argc,char **argv) {
         assert(feof(f)); fclose(f);
         printf("queue %d %d %d\n",p.queue_empty,p.queue_full,p.reset_limit);
         printf("allocation %d %d %d\n",p.allocation_total,p.allocation_printed,p.allocation_left);
+        printf("transmit %d\n",p.transmit_mode);
     } else fallback_fixture(&p);
     VjInfo i={0};
     strcpy(i.name,p.job);

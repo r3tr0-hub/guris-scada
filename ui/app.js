@@ -1,4 +1,4 @@
-/* Guris SCADA 0.1.41. The PLC is the only source of displayed setting values. */
+/* Guris SCADA 0.1.42. The PLC is the only source of displayed setting values. */
 (async () => {
   'use strict';
 
@@ -1068,8 +1068,8 @@
       e.querySelector('.sc-option-state').textContent = on ? t("ВКЛ") : t("ВЫКЛ");
       e.disabled = !engineer || optionBusy;
     });
-    $('[data-system-summary]').textContent = t("SCADA {0} · локальный режим", [state.version || '0.1.41']);
-    $('[data-about-version]').textContent=state.version||'0.1.41';
+    $('[data-system-summary]').textContent = t("SCADA {0} · локальный режим", [state.version || '0.1.42']);
+    $('[data-about-version]').textContent=state.version||'0.1.42';
     $('[data-exit]').hidden=state.options?.exitButton===false;
     $$('[data-exit]').forEach(b=>b.disabled=exitRequested);
     const font=['system','tahoma','arial','verdana'].includes(state.options?.font)?state.options.font:'system';
@@ -1845,7 +1845,7 @@
   functionalityBrowser = window.SCADA_FUNCTIONALITY?.create(root,{api,t,I18n,getState:()=>state,display,editable,requestWrite,navigate:setPage,openNumber});
   performanceBrowser = window.SCADA_FUNCTIONALITY?.create(root,{t,I18n,getState:()=>state,display,editable,requestWrite,navigate:setPage,openNumber,pageKey:'performance',catalogURL:'/performance.json',titleText:'Производительность'});
   engineeringBrowser = window.SCADA_FUNCTIONALITY?.create(root,{api,t,I18n,getState:()=>state,display,editable,requestWrite,requestCommand:key=>runCommand(key),navigate:setPage,openNumber,pageKey:'engineering',catalogURL:'/engineering.json',titleText:'Инженерные параметры'});
-  workflows=window.SCADA_WORKFLOWS?.create(root,{api,token,isEngineer,t,I18n,toast});
+  workflows=window.SCADA_WORKFLOWS?.create(root,{api,token,isEngineer,t,I18n,toast,readState:()=>online?state:null});
   productionBrowser=window.SCADA_PRODUCTION?.create(root,{api,t,I18n,token,navigate:setPage,getState:()=>state,getAlarm:id=>alarmMessages[String(id)]});
   manualBrowser=window.SCADA_MANUALS?.create(root,{api,t,I18n,token});
   ioMonitor=window.SCADA_IO?.create(root,{api,getState:()=>state,isOnline:()=>online,t,I18n});
