@@ -88,14 +88,14 @@ static bool paths(void) {
     return true;
 }
 
-static bool file_hash(HANDLE f,const char *expected) {
+static bool file_digest(HANDLE f,char hex[65]) {
     BCRYPT_ALG_HANDLE alg=NULL;
     BCRYPT_HASH_HANDLE hash=NULL;
     bool ok=false;
     BYTE block[8192],digest[32];
-    char hex[65];
-    LARGE_INTEGER size;
+    LARGE_INTEGER size,start={0};
     if (!GetFileSizeEx(f,&size) || size.QuadPart<=0 || size.QuadPart>VJ_FILE_LIMIT ||
+        !SetFilePointerEx(f,start,NULL,FILE_BEGIN) ||
         BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)<0 ||
         BCryptCreateHash(alg,&hash,NULL,0,NULL,0,0)<0) goto finish;
     for (;;) {
@@ -106,11 +106,15 @@ static bool file_hash(HANDLE f,const char *expected) {
     }
     if (BCryptFinishHash(hash,digest,sizeof digest,0)<0) goto finish;
     for (unsigned i=0;i<32;++i) snprintf(hex+i*2,3,"%02x",(unsigned)digest[i]);
-    ok=!strcmp(hex,expected);
+    ok=true;
 finish:
     if (hash) BCryptDestroyHash(hash);
     if (alg) BCryptCloseAlgorithmProvider(alg,0);
     return ok;
+}
+static bool file_hash(HANDLE f,const char *expected) {
+    char hex[65];
+    return file_digest(f,hex) && !strcmp(hex,expected);
 }
 /* Return the locked file, no delete/share-write during hash and loading. */
 static HANDLE verified_dll(void) {
@@ -445,14 +449,18 @@ static bool transfer(const wchar_t *job,bool test,bool sending) {
         FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if (f==INVALID_HANDLE_VALUE) return fail("Не удалось открыть выбранный CIFF в local/cdek/jobs");
     BY_HANDLE_FILE_INFORMATION stat;
+    char hex[65];
     bool ok=false;
     if (!GetFileInformationByHandle(f,&stat) ||
         (stat.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
         stat.nFileSizeHigh || !stat.nFileSizeLow || stat.nFileSizeLow>VJ_FILE_LIMIT) {
         fail("Некорректный файл CIFF");
-    } else if (test!=file_hash(f,VJ_AUTO_HASH)) {
-        fail(test?"Нет совпадения с тестовым шаблоном из комплекта SCADA":
-                  "Тестовый шаблон нельзя загружать как рабочий");
+    } else if (!file_digest(f,hex)) {
+        fail("Не удалось проверить файл CIFF. Загрузка отменена");
+    } else if (test && strcmp(hex,VJ_AUTO_HASH)) {
+        fail("Нет совпадения с тестовым шаблоном из комплекта SCADA");
+    } else if (!test && (!strcmp(hex,VJ_AUTO_HASH) || !strcmp(hex,VJ_AUTO_LEGACY_HASH))) {
+        fail("Тестовый шаблон нельзя загружать как рабочий");
     } else {
         LONG id=0;
         BSTR source=SysAllocString(file),name=SysAllocString(remote);
@@ -510,7 +518,10 @@ static bool select_job(const wchar_t *job,const char *xml,const char *expected,i
         } else if (!strcmp(live.job,observed.name) && live.product==product && live.supplier==16 &&
                    live.has_counter && data_loaded(&live)) return true;
     } while (GetTickCount64()<until);
-    if (test) return fail("Не подтверждены тестовое задание, поля или остаток 10. Не запускайте линию, проверьте очередь");
+    if (test) {
+        char message[sizeof error];
+        return fail(test_timeout_message(&before,&observed,&live,product,message,sizeof message));
+    }
     return fail("Выбор принят, но задание, поля или файл не подтверждены. Проверьте принтер");
 }
 

@@ -3,6 +3,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import runpy
 import subprocess
 import tempfile
 import zipfile
@@ -55,10 +56,25 @@ def main():
         assert ('#define VJ_HASH "'+sha+'"') in (BASE/"model.h").read_text()
         print("PASS supported ZBC2.dll checksum")
     if args.auto_job:
-        sha=hashlib.sha256(args.auto_job.read_bytes()).hexdigest()
+        validator=runpy.run_path(str(BASE.parents[1]/"tools"/"make_cdek_test_job.py"))
+        raw=args.auto_job.read_bytes()
+        validator["validate"](raw)
+        # Regression: a 90 degree caption can extend beyond the bottom of the
+        # frame even when its height in the XML is much smaller than the limit.
+        for key,good,bad in (("ImageHeight","7158","8400"), ("W","6700","7942")):
+            def attr(value):
+                return f"<{key}>{value}</{key}>".encode("utf-16le")
+            assert raw.count(attr(good))==1
+            try:
+                validator["validate"](raw.replace(attr(good),attr(bad)))
+            except ValueError as exc:
+                assert ("ImageHeight" if key=="ImageHeight" else "Field02") in str(exc)
+            else:
+                raise AssertionError("Oversized test design accepted")
+        sha=hashlib.sha256(raw).hexdigest()
         assert args.auto_job.name=="CDEK_code128_AUTO.ciff"
         assert ('#define VJ_AUTO_HASH "'+sha+'"') in (BASE/"auto_job.h").read_text()
-        print("PASS pinned test CIFF checksum")
+        print("PASS pinned CIFF, 6330 canvas, rotated caption and field links")
 
 if __name__=="__main__":
     main()

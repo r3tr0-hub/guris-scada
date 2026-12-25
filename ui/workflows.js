@@ -163,12 +163,12 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
         const details=locked?row(`<strong>А${fmt}</strong><span>${esc(t.ip)}</span>`):
             row(pick('format','Формат',fmts.map(([f])=>[f,`А${f} · [T1${f}]`]),fmt),inp('testip','IP Videojet',ip,'inputmode="decimal" maxlength="15"'));
         const tools=row(btn('teststatus',selected?'Считать остаток':'Проверить связь',selected?'wf-primary':'',!role),
-            btn('testpreview','Отпечаток','',!role));
+            btn('testpreview','Активный оттиск','',!role));
         const op=idle?btn('testupload','Загрузить тестовый шаблон','wf-primary',!role):
             loaded?btn('testselect','Активировать 10 отпечатков','wf-primary',!role):'';
         const done=locked?btn('testfinish',loaded||t.state==='upload_unknown'?'Закрыть проверку':'Завершить тест','',!role):'';
         const hint=!role?'Войдите как инженер.':idle?'Остановите КП4. Загрузка сохранит шаблон без запуска печати.':
-            loaded?'Файл проверен. На панели Videojet убедитесь, что очередь заданий пуста.':
+            loaded?'На Videojet выделите AUTO без «ОК». Проверьте образец и нажмите «Отмена». При несовместимости закройте проверку.':
             uncertain?'Не отправляйте команду повторно. Проверьте задание и очередь на панели.':
             !valid?'Сверьте задание и лимит на панели. Считайте остаток перед продолжением.':
             v.remaining===0?'Лимит исчерпан. Остановите КП4 и проверьте десятый пакет.':
@@ -316,7 +316,7 @@ window.SCADA_WORKFLOWS={create:function create(root,ctx) {
             testView=ip;
             if(k==='teststatus'||k==='testpreview')return send(k,args);
             if(k==='testupload')return confirmAction('Загрузить тестовый шаблон?',who+'. Остановите машину. Одноимённый неактивный шаблон на принтере будет заменён.',()=>send(k,args),'','Загрузить');
-            if(k==='testselect')return confirmAction('Активировать тестовый тираж?',who+`. От [T1${f}]16000000001 до [T1${f}]16000000010. Печать начнётся по сигналам станка. Дождитесь подтверждения. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. Очередь Videojet пуста. Тестовые пакеты пойдут отдельно.','Активировать');
+            if(k==='testselect')return confirmAction('Активировать тестовый тираж?',who+`. От [T1${f}]16000000001 до [T1${f}]16000000010. Печать начнётся по сигналам станка. Дождитесь подтверждения. Лимит принтера не останавливает КП4.`,()=>send(k,{...args,verified:1}),'КП4 остановлена. На панели виден образец AUTO без ошибки. Очередь пуста. Образцы пойдут отдельно.','Активировать');
             if(k==='testfinish'){
                 const sent=['selected','unknown'].includes(t.state);
                 return confirmAction('Закрыть запись испытания?',who+'. Закрытие записи не останавливает КП4 и не снимает задание на принтере.',

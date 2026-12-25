@@ -15,6 +15,35 @@ static void fallback_fixture(VjParams *p) {
     assert(param(p,"Imaging/CLARiTY Data File/Exhausted","0"));
     assert(param(p,"Imaging/CLARiTY Data File/Load","\\Hard Disk/CLARiTY Data File.txt"));
 }
+static void check_timeout_messages(VjInfo before,VjInfo now,VjParams p) {
+    char msg[512];
+    VjInfo actual=now;
+    VjParams fields=p;
+#define EXPECT_TIMEOUT(part) do { \
+    assert(!test_started(&before,&actual,&fields,12)); \
+    const char *why=test_timeout_message(&before,&actual,&fields,12,msg,sizeof msg); \
+    assert(strstr(why,"Не запускайте КП4") && strstr(why,part)); \
+    actual=now;fields=p; \
+} while (0)
+    strcpy(before.name,"CDEK_code128");
+    actual=before;fields.product=14;
+    EXPECT_TIMEOUT("осталось CDEK_code128");
+    strcpy(actual.name,"Demo2");EXPECT_TIMEOUT("выбрано Demo2");
+    strcpy(actual.name,"<unsafe>");EXPECT_TIMEOUT("совместимость");
+    actual.name[0]=0;EXPECT_TIMEOUT("имя задания");
+    fields.job[0]=0;EXPECT_TIMEOUT("Новый выбор");
+    actual.selected[0]=0;EXPECT_TIMEOUT("Новый выбор");
+    actual.total++;EXPECT_TIMEOUT("режим принтера");
+    fields.product=14;EXPECT_TIMEOUT("поля 2 и 4");
+    fields.supplier=15;EXPECT_TIMEOUT("поля 2 и 4");
+    fields.counter_value=2;EXPECT_TIMEOUT("поле 5");
+    actual.remaining=9;EXPECT_TIMEOUT("остаток 10 из 10");
+    actual.has_allocation=false;EXPECT_TIMEOUT("остаток 10 из 10");
+    actual.job_flags=0;EXPECT_TIMEOUT("остаток 10 из 10");
+    assert(strstr(test_timeout_message(&before,&before,&p,12,msg,8),"Не запускайте КП4"));
+    before=now;EXPECT_TIMEOUT("Новый выбор");
+#undef EXPECT_TIMEOUT
+}
 static void check_test_run(void) {
     char xml[256];
     assert(!make_selection(xml,sizeof xml,VJ_TEST_JOB,"12"));
@@ -49,6 +78,7 @@ static void check_test_run(void) {
     assert(param(&p,"Imaging/UserFields/5-1-1/Value","000000001"));
     assert(param(&p,"Imaging/UserFields/5-1-1/Type","5"));
     assert(test_started(&before,&now,&p,12));
+    check_timeout_messages(before,now,p);
     assert(!test_started(&before,&now,&p,13));
     assert(!test_started(&now,&now,&p,12));
     assert(!ready(&now,&p) && !data_loaded(&p));

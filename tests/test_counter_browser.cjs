@@ -91,6 +91,7 @@ const lost='Результат активации неизвестен. Пров
    const yes=dialog.locator('[data-wf="confirm"]');
    if(needsCheck){
     assert(await yes.isDisabled(),'confirmation must start locked');
+    if(action==='testselect')assert((await dialog.innerText()).includes('образец AUTO без ошибки'));
     await dialog.locator('[name="verified"]').check();
    }
    assert(await yes.isEnabled());
@@ -120,6 +121,8 @@ const lost='Результат активации неизвестен. Пров
    await confirm('testupload',false);
    await available('testselect').waitFor();
    assert((await scope.innerText()).includes(job));
+   assert((await scope.innerText()).includes('При несовместимости закройте проверку'));
+   if(!loseAck)await frame('loaded');
    assert.equal(await scope.locator('[name="testip"]:enabled,[name="format"]:enabled').count(),0);
    assert(!await available('testupload').isVisible());
   }

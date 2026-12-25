@@ -14,6 +14,29 @@ BASE_SHA256 = "aadbaca2eaa6c57abc0286dc2bdb2f7ee87cfde4de2c46b640fb654f3cdfbe41"
 NAME = "CDEK_code128_AUTO.ciff"
 FIRST = "000000001"
 LAST = "000000010"
+PROFILE = "DataFlex 6330(53mm) - Intermittent"
+
+
+def verify_layout(root):
+    """CIFF lengths are hundredths of a mm. KP4 reports 640 x 900 dots at 12 dots/mm."""
+    check(root.find("Header").get("DesignedFor") == PROFILE, "Wrong printer profile")
+    image, = root.findall("SubImage")
+    meta = image.find("SubHeader")
+    check(meta.findtext("ImageRotation") == "0" and meta.findtext("XRes") == "0.120000",
+          "Unexpected print resolution or rotation")
+    width, height = (int(meta.findtext("Image" + k)) for k in ("Width", "Height"))
+    for k, size, dots in (("Width", width, 640), ("Height", height, 900)):
+        limit = int(meta.findtext("MaxImage" + k))
+        check(0 < size <= limit and limit * 12 <= dots * 100,
+              f"Image{k} {size} exceeds the 6330 canvas")
+    for field in image.findall("Field"):
+        x, y, w, h = (int(field.findtext(k)) for k in ("X", "Y", "W", "H"))
+        rotation = field.findtext("Orientation", "0")
+        check(rotation in ("0", "90"), "Unexpected field rotation")
+        if rotation == "90":
+            w, h = h, w
+        check(0 <= x < x+w <= width and 0 <= y < y+h <= height,
+              "Field outside the canvas: " + field.get("Name", "?"))
 
 
 def check(ok, reason):
@@ -26,6 +49,7 @@ def validate(raw):
     check(raw.startswith(codecs.BOM_UTF16_LE), "CIFF must be UTF-16LE with BOM")
     root = ET.fromstring(raw)
     check(root.tag == "ImageDesign" and root.get("Version") == "23", "Unexpected CIFF version")
+    verify_layout(root)
     fields = {f.get("Name"): f for f in root.findall("SubImage/Field")}
     check(len(fields) == len(root.findall("SubImage/Field")), "Ambiguous field names")
     check(root.find(".//Encryption") is None, "External data source")
@@ -62,10 +86,13 @@ def build(source):
     check(hashlib.sha256(source).hexdigest() == BASE_SHA256,
           "The source CIFF does not match the reviewed original")
     snapshot = ET.fromstring(source).findtext("SubImage/Field[@Name='5']/CalcData")
-    # Keep the original BOM, declaration, all whitespace, vendor header, Code 128
-    # parameters and head geometry byte-for-byte outside the targeted edits.
+    # The saved 23-character caption extended to 458 + 7942 = 8400.
+    # For the 16-character trial bound the caption by the existing barcode's
+    # far edge (492 + 6666). Neither its font nor the barcode has to be scaled.
     text = source[len(codecs.BOM_UTF16_LE):].decode("utf-16le")
     for old, new, n in (
+        ("<ImageHeight>8400</ImageHeight>", "<ImageHeight>7158</ImageHeight>", 1),
+        ("<Y>458</Y><W>7942</W>", "<Y>458</Y><W>6700</W>", 1),
         ("<![CDATA[[P", "<![CDATA[[T", 6),
         (snapshot, FIRST, 5),
         ("<Encryption>CLARiTY.Encryption.DataFile</Encryption>", "", 1),

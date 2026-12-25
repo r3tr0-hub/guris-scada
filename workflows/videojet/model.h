@@ -160,6 +160,34 @@ static bool valid_job(const char *job) {
     if (!n || n>60) return false;
     return strspn(job,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==n;
 }
+/* Explain only the last snapshot after the existing poll deadline. If the
+   name did not switch, the field snapshot can still belong to the old job. */
+static const char *test_timeout_message(const VjInfo *before,const VjInfo *now,
+                                        const VjParams *p,int product,char *buf,size_t cap) {
+    if (!now->has_job || !*now->name)
+        return "Не запускайте КП4. Принтер не сообщил имя задания. Проверьте очередь.";
+    if (strcmp(now->name,VJ_TEST_JOB)) {
+        if (valid_job(now->name)) {
+            int n=snprintf(buf,cap,"Не запускайте КП4. На принтере %s %s. Проверьте совместимость AUTO и очередь.",
+                           !strcmp(before->name,now->name)?"осталось":"выбрано",now->name);
+            if (n>0 && (size_t)n<cap) return buf;
+        }
+        return "Не запускайте КП4. Выбор AUTO не подтверждён. Проверьте совместимость задания и очередь.";
+    }
+    if (strcmp(p->job,now->name) || !*now->selected || same_selection(before,now))
+        return "Не запускайте КП4. Новый выбор AUTO не подтверждён. Сверьте задание и очередь.";
+    if (!now->has_state || !now->has_counts || now->fault_type || *now->fault ||
+        (now->flags&0x7d) || now->total!=before->total || p->line_select)
+        return "Не запускайте КП4. Сверьте режим принтера, ошибки и общий счётчик.";
+    if (p->product!=product || p->supplier!=16)
+        return "Не запускайте КП4. В AUTO не подтверждён код продукта или поставщика. Сверьте поля 2 и 4.";
+    if (!now->has_allocation || !(now->job_flags&VJ_PRODLIMIT) ||
+        (now->job_flags&(VJ_LINEUPDATE|VJ_EXPIRED)) || now->remaining!=VJ_TEST_LIMIT)
+        return "Не запускайте КП4. В AUTO не подтверждён остаток 10 из 10. Сверьте лимит и очередь.";
+    if ((p->has_type && !p->has_counter) || (p->has_value && p->counter_value!=1))
+        return "Не запускайте КП4. Сверьте тип счётчика в поле 5 и начальный номер 000000001.";
+    return "Не запускайте КП4. Состояние AUTO не подтверждено. Проверьте панель и очередь.";
+}
 static bool make_selection(char *dst,size_t cap,const char *job,const char *product) {
     if (!valid_job(job) || test_job(job) || strlen(product)!=2 || decimal(product)<11 || decimal(product)>15) return false;
     /* IZBC2MasterSession.SelectJob's cMax is bytes, not a count of fields.
