@@ -97,31 +97,50 @@ def check_readback(exe, path, original, tmp):
     def accepted(raw):
         src, dst = tmp/"incoming.bin", tmp/"normalized.bin"
         src.write_bytes(raw)
-        pin = run(exe, src, dst).strip()
-        return pin != "reject" and hashlib.sha256(dst.read_bytes()).hexdigest() == pin
+        if run(exe, src, dst).strip() != "body":
+            return False
+        digest = hashlib.sha256(dst.read_bytes()).hexdigest()
+        return run(exe, digest).strip() == "accept"
 
     with zipfile.ZipFile(path) as archive:
         info = archive.getinfo("AUTO-Save.bin")
-        assert info.file_size == 12086
+        assert 0 < info.file_size <= 65536
         raw = archive.read(info)
-    assert accepted(raw)
     native = original.read_bytes()
     assert accepted(native) and not accepted(native[:-2])
-    stamp = "46381.502222".encode("utf-16le")
-    assert raw.count(stamp) == 1
-    assert accepted(raw.replace(stamp, "47951.123456".encode("utf-16le")))
-    assert not accepted(raw.replace(stamp, "47951,123456".encode("utf-16le")))
-    for a,b in (("<Rollover>0", "<Rollover>1"), ("<Code128", "<Code129"),
-                ("<NoOfChars>9", "<NoOfChars>8"), ("<EndVal><![CDATA[999", "<EndVal><![CDATA[998"),
-                ('SrcFieldName="5"', 'SrcFieldName="4"'), ("<Default><![CDATA[16", "<Default><![CDATA[17"),
-                ("<Default><![CDATA[[P", "<Default><![CDATA[[T"), ("<ImageWidth>3267", "<ImageWidth>3268"),
-                ("<ClStVersionInfo>P", "<ClStVersionInfo>Q")):
-        old, new = (v.encode("utf-16le") for v in (a,b))
-        assert old in raw and not accepted(raw.replace(old,new,1)),a
-        assert old in native and not accepted(native.replace(old,new,1)),a
-    for bad in (raw[:-1], raw+b"\x00", raw[2:], raw[:-2]+b"\x00\x00"):
-        assert not accepted(bad)
-    print("PASS KP4 capture, timestamp variation, original and modified CIFF files")
+    assert accepted(raw), "unknown printer header or print definition"
+    for src in (raw, native):
+        def replace(old, new):
+            a, b = [v.encode("utf-16le") for v in (old,new)]
+            assert a in src, old
+            return src.replace(a,b,1)
+
+        xml = ET.fromstring(src)
+        version = xml.findtext("Header/ClStVersionInfo")
+        date = xml.findtext("Header/LastDownloaded")
+        for count in (90,99,162,216,252):
+            assert accepted(replace(version,version[:70]+'A'*(count-70)))
+        for value in (version+'!', version+'!_'+('A'*27)):
+            assert accepted(replace(version,value))
+        for bad in ("", "A"*90, version+"<", version+"\0", version+"A"*1024,
+                    version+"</ClStVersionInfo><Extra>"):
+            assert not accepted(replace(version,bad))
+        if date:
+            for stamp in ("47951.123456", "46381.5", "46381"):
+                assert accepted(replace(date,stamp))
+            for bad in ("", "47951,123456","47951.","47951.0<","NaN","47951.1234567890"):
+                assert not accepted(replace(date,bad))
+        for a,b in (("<Rollover>0", "<Rollover>1"), ("<Code128", "<Code129"),
+                    ("<NoOfChars>9", "<NoOfChars>8"), ("<EndVal><![CDATA[999", "<EndVal><![CDATA[998"),
+                    ('SrcFieldName="5"', 'SrcFieldName="4"'), ("<Default><![CDATA[16", "<Default><![CDATA[17"),
+                    ("<Default><![CDATA[[P", "<Default><![CDATA[[T"), ("<ImageWidth>3267", "<ImageWidth>3268"),
+                    ("<ClStVersionInfo>P", "<ClStVersionInfo>Q"), ("6330(53mm)", "6530(53mm)"),
+                    ("</Header>", "<Unknown/></Header>"), ("<Field ", "<FieldX "),
+                    ('Version="23"', 'Version="24"'),("PromptForValue","ResetToStartVal")):
+            assert not accepted(replace(a,b)),a
+        for bad in (src[:-1], src+b"\x00", src[2:], src[:-2]+b"\x00\x00", src*6):
+            assert not accepted(bad)
+    print("PASS KP4 capture, variable header, profile, counter, bindings, layout and size guards")
 
 
 def main():

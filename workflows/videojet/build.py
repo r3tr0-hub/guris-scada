@@ -6,13 +6,17 @@ import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+MINIZ = HERE.parents[1] / "vendor" / "miniz"
 
 def build(zig, output):
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(zig + ["cc", "-target", "x86-windows-gnu", "-std=c11",
         "-Os", "-s", "-Wall", "-Wextra", "-Werror", "-municode",
-        "bridge.c", "-lbcrypt", "-lole32", "-loleaut32", "-lshlwapi",
+        "-DMINIZ_NO_STDIO", "-DMINIZ_NO_ZLIB_COMPATIBLE_NAMES", "-I", str(MINIZ),
+        "bridge.c", *(str(MINIZ / (name + ".c")) for name in
+                      ("miniz", "miniz_tdef", "miniz_tinfl", "miniz_zip")),
+        "-lbcrypt", "-lole32", "-loleaut32", "-lshlwapi",
         "-luser32", "-lxmllite", "-lws2_32", "-o", str(output)], cwd=HERE, check=True)
 
 if __name__ == "__main__":

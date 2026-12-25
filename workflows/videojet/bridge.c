@@ -15,6 +15,7 @@
 #include <limits.h>
 #include "model.h"
 #include "auto_readback.h"
+#include "readback_report.h"
 #include "params.h"
 
 _Static_assert(sizeof(void*)==4,"ZBC2 must be hosted in a 32-bit process");
@@ -194,46 +195,90 @@ static bool read_info(void *p,VjInfo *info) {
     return info->has_state && info->has_counts && info->has_job;
 }
 
-/* Only the received CIFF is eligible for the KP4 serialization. Keep local
-   source hashing, DLL verification and BMP validation wholly separate. */
-static const char *check_ciff(void *p) {
-    LONG declared=0;
-    char remote[96];
-    if (!get_text(p,20,remote,sizeof remote) || strcmp(remote,VJ_TEST_JOB ".ciff"))
-        return "Videojet вернул другое имя CIFF. Сверьте AUTO на панели";
-    if (!get_int(p,16,&declared) || !auto_length((size_t)declared))
-        return "Неизвестный размер CIFF от Videojet. Сохраните отчёт сверки AUTO";
-    if (!*tmp_path) return "Не задан временный файл для сверки AUTO";
-    BSTR name=SysAllocString(tmp_path);
-    bool ok=name && SUCCEEDED(VCALL(p,28,SaveFile)(p,name));
-    SysFreeString(name);
-    if (!ok) return "ZBC2 не сохранила ответ CIFF в Windows. Проверьте доступ к local/cdek";
-    HANDLE f=CreateFileW(tmp_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
-    if (f==INVALID_HANDLE_VALUE) return "Windows не открыла временный CIFF для сверки AUTO";
-    BYTE bytes[VJ_AUTO_BYTES],digest[32];
-    BY_HANDLE_FILE_INFORMATION stat;
-    DWORD got=0;
-    ok=GetFileInformationByHandle(f,&stat) &&
-        !(stat.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
-        !stat.nFileSizeHigh && stat.nFileSizeLow==(DWORD)declared &&
-        ReadFile(f,bytes,(DWORD)declared,&got,NULL) && got==(DWORD)declared;
-    CloseHandle(f);
-    if (!ok) return "Ошибка чтения временного CIFF или расхождение размера ответа";
-    const char *expected=auto_digest_target(bytes,got);
-    if (!expected) return "Формат CIFF от Videojet изменился. Сохраните отчёт сверки AUTO";
+/* One request per process. Keep the actual Save bytes for a local diagnostic
+   only if the expected CIFF name and type were both verified. */
+static struct {
+    bool requested, received, exact_name, upload_called, selection_called;
+    HRESULT request_hr, size_hr, name_hr, save_hr, upload_hr, select_hr;
+    DWORD win_error, actual;
+    LONG declared;
+    char sha[65], body_sha[65], size_error[150];
+    AutoHeader header;
+    BYTE bytes[VJ_AUTO_MAX];
+} audit={.request_hr=E_PENDING,.size_hr=E_PENDING,.name_hr=E_PENDING,.save_hr=E_PENDING,
+    .upload_hr=E_PENDING,.select_hr=E_PENDING,.declared=-1};
+
+static bool digest_bytes(BYTE *bytes,DWORD n,char hex[65]) {
+    BYTE digest[32];
     BCRYPT_ALG_HANDLE alg=NULL;
     BCRYPT_HASH_HANDLE hash=NULL;
-    ok=BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)>=0 &&
+    bool ok=BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)>=0 &&
         BCryptCreateHash(alg,&hash,NULL,0,NULL,0,0)>=0 &&
-        BCryptHashData(hash,bytes,got,0)>=0 &&
+        BCryptHashData(hash,bytes,n,0)>=0 &&
         BCryptFinishHash(hash,digest,sizeof digest,0)>=0;
     if (hash) BCryptDestroyHash(hash);
     if (alg) BCryptCloseAlgorithmProvider(alg,0);
-    if (!ok) return "Windows не вычислила контрольную сумму CIFF";
-    char hex[65];
+    if (!ok) return false;
     for (unsigned i=0;i<32;++i) snprintf(hex+i*2,3,"%02x",(unsigned)digest[i]);
-    return strcmp(hex,expected) ? "Содержимое AUTO отличается от проверенного шаблона. Сохраните отчёт сверки" : NULL;
+    return true;
+}
+
+static const char *check_ciff(void *p) {
+    if (!audit.requested || audit.received) return "Неожиданный ответ CIFF";
+    audit.received=true;
+    /* Use the same accessor order as Check_AUTO.exe on KP4. */
+    audit.size_hr=VCALL(p,16,GetInt)(p,&audit.declared);
+    BSTR remote=NULL;
+    audit.name_hr=VCALL(p,20,GetString)(p,&remote);
+    const wchar_t filename[]=L"CDEK_code128_AUTO.ciff";
+    audit.exact_name=audit.name_hr==S_OK && remote &&
+        SysStringLen(remote)==COUNT(filename)-1 && !wcscmp(remote,filename);
+    SysFreeString(remote);
+    if (!audit.exact_name) return "Videojet не подтвердил имя CDEK_code128_AUTO.ciff";
+    if (audit.size_hr!=S_OK) {
+        snprintf(audit.size_error,sizeof audit.size_error,
+            "ZBC2 не сообщила размер CIFF (0x%08lx)",(unsigned long)audit.size_hr);
+        return audit.size_error;
+    }
+    if (audit.declared<=0 || audit.declared>VJ_AUTO_MAX) {
+        snprintf(audit.size_error,sizeof audit.size_error,
+            "Недопустимый размер ответа CIFF (%ld байт)",audit.declared);
+        return audit.size_error;
+    }
+    if (!*tmp_path) return "Не задан временный файл для сверки AUTO";
+    BSTR name=SysAllocString(tmp_path);
+    audit.save_hr=name?VCALL(p,28,SaveFile)(p,name):E_OUTOFMEMORY;
+    SysFreeString(name);
+    if (audit.save_hr!=S_OK) return "ZBC2 не сохранила ответ CIFF в Windows";
+    HANDLE f=CreateFileW(tmp_path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if (f==INVALID_HANDLE_VALUE) {
+        audit.win_error=GetLastError();
+        return "Windows не открыла временный CIFF";
+    }
+    BY_HANDLE_FILE_INFORMATION stat;
+    DWORD got=0;
+    bool ok=GetFileType(f)==FILE_TYPE_DISK && GetFileInformationByHandle(f,&stat) &&
+        !(stat.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        stat.nNumberOfLinks==1 && !stat.nFileSizeHigh && stat.nFileSizeLow>0 &&
+        stat.nFileSizeLow<=sizeof audit.bytes &&
+        ReadFile(f,audit.bytes,stat.nFileSizeLow,&got,NULL) && got==stat.nFileSizeLow;
+    if (!ok) audit.win_error=GetLastError();
+    CloseHandle(f);
+    if (!ok) return "Не удалось безопасно прочитать временный CIFF";
+    audit.actual=got;
+    if (!digest_bytes(audit.bytes,got,audit.sha)) return "Ошибка контрольной суммы CIFF";
+    if (got!=(DWORD)audit.declared) {
+        snprintf(audit.size_error,sizeof audit.size_error,
+            "Размер CIFF расходится. ZBC2 %ld байт, в файле %lu",audit.declared,(unsigned long)got);
+        return audit.size_error;
+    }
+    if (!auto_header(audit.bytes,got,&audit.header)) return "Неизвестный заголовок CIFF";
+    size_t off=audit.header.body_at;
+    if (!digest_bytes(audit.bytes+off,got-(DWORD)off,audit.body_sha))
+        return "Ошибка контрольной суммы макета AUTO";
+    if (!auto_body_match(audit.body_sha)) return "Содержимое макета AUTO отличается от эталона";
+    return NULL;
 }
 
 static bool check_bmp(void *p) {
@@ -474,7 +519,9 @@ static bool verify_remote(BSTR name) {
     if (!GetTempFileNameW(folder,L"vjc",0,tmp_path) || !DeleteFileW(tmp_path))
         return fail("Нужен доступ к local/cdek для сверки CIFF");
     LONG id=0;
+    audit.requested=true;
     HRESULT hr=VCALL(session,44,CiffReq)(session,name,0,&response_object,&id);
+    audit.request_hr=hr;
     if (!check(hr,"RequestCIFFFile") || !wait_for(id,CIFF,8000)) return false;
     if (!DeleteFileW(tmp_path)) return fail("Не удалось удалить временный CIFF");
     *tmp_path=0;
@@ -510,6 +557,7 @@ static bool transfer(const wchar_t *job,bool test,bool sending) {
             ok=true;
             if (sending) {
                 HRESULT hr=VCALL(session,64,Upload)(session,1,name,source,&response_object,&id);
+                if (test) { audit.upload_called=true; audit.upload_hr=hr; }
                 ok=check(hr,"SendFile") && wait_for(id,ACK,16000);
             }
             if (ok && test) ok=verify_remote(name);
@@ -541,6 +589,7 @@ static bool select_job(const wchar_t *job,const char *xml,const char *expected,i
     HRESULT hr=VCALL(session,84,SelectJob)(session,name,test?VJ_PRODLIMIT:0,test?VJ_TEST_LIMIT:0,
         (SHORT)strlen(xml),(BYTE*)xml,&response_object,&id);
     SysFreeString(name);
+    if (test) { audit.selection_called=true; audit.select_hr=hr; }
     if (!check(hr,"SelectJob") || !wait_for(id,ACK,6000)) return false;
     fields_sent=true;
     /* ACK covers enqueueing. Only read requests may be repeated. */
@@ -689,6 +738,45 @@ static void number(const char *key,bool known,uint32_t value) {
     if (known) printf("%lu",(unsigned long)value);
     else printf("null");
 }
+/* Run after COM teardown, never from a callback. No extra printer requests.
+   The report is local and is never used to approve the next activation. */
+static void report_trial_error(void) {
+    SYSTEMTIME t; GetLocalTime(&t);
+    char text[4096];
+    int n=snprintf(text,sizeof text,
+        "\xef\xbb\xbfGuris SCADA 0.1.40 / AUTO\r\n"
+        "local_time=%04u-%02u-%02uT%02u:%02u:%02u\r\n"
+        "action=%s active=%s flags=0x%08lx fault=%d\r\n"
+        "upload.called=%d hr=0x%08lx\r\n"
+        "request.called=%d hr=0x%08lx received=%d\r\n"
+        "size.hr=0x%08lx declared=%ld\r\n"
+        "name.hr=0x%08lx expected_name=%d\r\n"
+        "save.hr=0x%08lx win32=%lu disk.length=%lu\r\n"
+        "Save.sha256=%s\r\nversion_chars=%lu date_chars=%lu body_at=%lu\r\n"
+        "body.sha256=%s fileVerified=%d\r\n"
+        "select.called=%d hr=0x%08lx ack=%d\r\n"
+        "queue.empty=%d queue.full=%d line_select=%d\r\n"
+        "product=%d supplier=%d testPrefix=%d counter=%s hasType=%d\r\n"
+        "allocation.known=%d flags=0x%08lx remaining=%lu\r\n"
+        "error=%s\r\n",
+        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,action,observed.name,
+        (unsigned long)observed.flags,observed.fault_type,
+        audit.upload_called,(unsigned long)audit.upload_hr,
+        audit.requested,(unsigned long)audit.request_hr,audit.received,
+        (unsigned long)audit.size_hr,audit.declared,(unsigned long)audit.name_hr,audit.exact_name,
+        (unsigned long)audit.save_hr,(unsigned long)audit.win_error,(unsigned long)audit.actual,
+        audit.sha,(unsigned long)audit.header.version_chars,(unsigned long)audit.header.date_chars,
+        (unsigned long)audit.header.body_at,audit.body_sha,file_verified,
+        audit.selection_called,(unsigned long)audit.select_hr,fields_sent,
+        live.queue_empty,live.queue_full,live.line_select,live.product,live.supplier,live.test_prefix,
+        live.counter_text,live.has_type,observed.has_allocation,(unsigned long)observed.job_flags,
+        (unsigned long)observed.remaining,error);
+    bool wrote=n>0 && n<(int)sizeof text && write_ciff_report(folder,text,
+        audit.exact_name ? audit.bytes:NULL,audit.actual);
+    const char *suffix=wrote?". Отчёт в local/cdek/AUTO_read_last.zip":". Отчёт не записан";
+    if (strlen(error)+strlen(suffix)<sizeof error) strcat(error,suffix);
+}
+
 static void emit(bool ok) {
     if (!ok && !*error) fail("Операция Videojet не завершена");
     printf("{\"ok\":%s,\"ready\":%s,\"preview\":%s,\"fieldsSent\":%s",
@@ -733,6 +821,11 @@ int wmain(int argc,wchar_t **argv) {
     RELEASE(session);
     if (SUCCEEDED(hr)) CoUninitialize();
     if (*tmp_path) DeleteFileW(tmp_path);
+    if (!ok && *folder && (!strcmp(action,"testverify") || !strcmp(action,"testupload") ||
+                           !strcmp(action,"testselect"))) {
+        if (!*error) fail("Нет подтверждения от Videojet");
+        report_trial_error();
+    }
     emit(ok);
     return ok?0:1;
 }
