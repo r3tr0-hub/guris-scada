@@ -20,7 +20,6 @@ def sha256(path):
 
 
 WORKERS = {
-    'workflows/usb/Export.exe': (0x8664, 0x20b, 3),
     'workflows/labels/Label.exe': (0x8664, 0x20b, 3),
     'workflows/videojet/Videojet.exe': (0x14c, 0x10b, 3),
 }

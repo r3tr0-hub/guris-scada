@@ -189,10 +189,27 @@ static void check_test_run(void) {
     }
     assert(p.counter_value==12354 && !strcmp(p.counter_text,"000012354"));
     assert(test_verified(&now,&p) && test_can_replace(&now,&p));
+    assert(!test_limit_verified(&now,&p));
+    bad=now;bad.flags=4;bad.fault_type=1;
+    strcpy(bad.fault,"PrintLimitReached");
+    assert(test_limit_verified(&bad,&p) && !test_verified(&bad,&p));
+    assert(bad.flags==4 && bad.fault_type==1 && !strcmp(bad.fault,"PrintLimitReached"));
+    q=p;q.line_select=true;assert(!test_limit_verified(&bad,&q));
+    q=p;q.has_counter=false;assert(!test_limit_verified(&bad,&q));
+    q=p;q.test_prefix=false;assert(!test_limit_verified(&bad,&q));
+    q=p;q.queue_empty=0;assert(!test_limit_verified(&bad,&q));
+    q=p;q.counter_value=12353;assert(!test_limit_verified(&bad,&q));
+    q=p;q.allocation_left=1;q.allocation_printed=9;assert(!test_limit_verified(&bad,&q));
+    strcpy(bad.fault,"E1005 (other)");assert(!test_limit_verified(&bad,&p));
+    strcpy(bad.fault,"E1241");assert(!test_limit_verified(&bad,&p));
+    strcpy(bad.fault,"E1005");bad.flags=6;assert(test_limit_verified(&bad,&p));
+    bad.flags=14;assert(!test_limit_verified(&bad,&p));
+    bad.flags=6;bad.fault_type=0;assert(!test_limit_verified(&bad,&p));
+    bad.fault_type=1;
     p.counter_value=12355;strcpy(p.counter_text,"000012355");
-    assert(test_verified(&now,&p));
+    assert(test_verified(&now,&p) && test_limit_verified(&bad,&p));
     p.counter_value=12356;strcpy(p.counter_text,"000012356");
-    assert(!test_verified(&now,&p));
+    assert(!test_verified(&now,&p) && !test_limit_verified(&bad,&p));
 }
 static void check_transmit_mode(void) {
     VjParams sample;

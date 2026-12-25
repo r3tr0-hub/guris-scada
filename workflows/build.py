@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the three isolated Windows workers next to the SCADA executable."""
+"""Build the isolated Windows workers next to the SCADA executable."""
 import argparse
 import pathlib
 import shutil
@@ -14,7 +14,6 @@ ROOT = pathlib.Path(__file__).resolve().parent
 def build(zig, output_dir):
     output_dir = output_dir.resolve()
     for module, name, libraries in (
-        ('usb', 'Export', ['-lbcrypt']),
         ('labels', 'Label', ['-Wno-unused-function', '-lgdi32', '-lwinspool', '-luser32', '-lws2_32']),
     ):
         output = output_dir / module / (name + '.exe')

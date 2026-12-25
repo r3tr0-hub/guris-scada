@@ -409,6 +409,7 @@ static int cdl_action(CdekLedger *l,const char *action,Pair *p,int n,int enginee
     return cdl_commit(l);
 }
 
+#ifdef CDEK_ARCHIVE_REGRESSION
 static int cdl_read_job(CdekLedger *l,CdekJob *job){
     sqlite3_stmt *s=cdl_stmt(l,"SELECT id,line,format,first,last,attempt,status,sha256 FROM jobs WHERE line=4 AND closed IS NULL");
     if(!s)return 0;
@@ -458,6 +459,7 @@ static int cdl_export_end(CdekLedger *l,const CdekJob *job,int success,const cha
 
 /* Search by the complete barcode (format + supplier 16 + serial), or by
  * exactly nine digits across every format. Reservations do not prove print. */
+#endif
 static int cdl_lookup(const char *text,int *fmt,int *serial){
     *fmt=0;*serial=-1;
     if(!text)return 1;

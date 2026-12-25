@@ -16,9 +16,9 @@ function Write-Field([string]$text, [int]$width) {
 }
 try {
     $w.Write([int]4)
-    $w.Write([int]100000)
-    $w.Write([int]100499)
-    $w.Write([int]500)
+    $w.Write([int]12345)
+    $w.Write([int]12354)
+    $w.Write([int]10)
     Write-Field '' 256
     Write-Field '001234' 64
     Write-Field 'Пакет курьерский Эконом А4 (белый)' 192
@@ -32,9 +32,8 @@ try {
     $w.Dispose()
 }
 if ((Get-Item -LiteralPath $payload).Length -ne 1344) { throw 'Invalid fixture length' }
-Push-Location -LiteralPath $dir
-try {
-    $result = & $exe preview | ConvertFrom-Json
+function Test-LabelPreview([ValidateSet("preview","autopreview","demopreview")][string]$verb) {
+    $result = & $exe $verb | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $result.ok -ne $true -or $result.spoolId -ne 0) {
         throw ('Preview failed ' + $result.error)
     }
@@ -43,8 +42,17 @@ try {
         [BitConverter]::ToInt32($raw,22) -ne 600 -or [BitConverter]::ToUInt16($raw,28) -ne 1) {
          throw 'Invalid BMP'
     }
+    $out = Join-Path $sub ($verb + '.bmp')
+    Move-Item -LiteralPath $bitmap -Destination $out
+    Write-Output $out
+}
+Push-Location -LiteralPath $dir
+try {
+    $images = @('demopreview','autopreview','preview') | ForEach-Object { Test-LabelPreview $_ }
+    $hashes = $images | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash }
+    if (($hashes | Sort-Object -Unique).Count -ne 3) { throw 'Label modes rendered identical BMPs' }
     Remove-Item -LiteralPath $payload
-    Write-Output $bitmap
+    Write-Output $images
 } finally {
     Pop-Location
 }

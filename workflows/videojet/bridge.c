@@ -776,7 +776,7 @@ static void report_trial_error(void) {
     SYSTEMTIME t; GetLocalTime(&t);
     char text[4096];
     int n=snprintf(text,sizeof text,
-        "\xef\xbb\xbfGuris SCADA 0.1.42 / AUTO\r\n"
+        "\xef\xbb\xbfGuris SCADA 0.1.43 / AUTO\r\n"
         "local_time=%04u-%02u-%02uT%02u:%02u:%02u\r\n"
         "action=%s active=%s flags=0x%08lx fault=%d\r\n"
         "upload.called=%d hr=0x%08lx\r\n"
@@ -823,6 +823,8 @@ static void emit(bool ok) {
     printf(",\"fileVerified\":%s,\"testActive\":%s,\"testVerified\":%s",
         file_verified?"true":"false",test_job(observed.name)?"true":"false",
         ok&&test_verified(&observed,&live)?"true":"false");
+    printf(",\"limitVerified\":%s",ok && !strcmp(action,"status") &&
+        test_limit_verified(&observed,&live)?"true":"false");
     field("selectedAt",observed.selected); field("fault",observed.fault);
     number("flags",observed.has_state,observed.flags);
     number("jobFlags",observed.has_allocation,observed.job_flags);

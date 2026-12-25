@@ -188,6 +188,20 @@ static bool test_verified(const VjInfo *i,const VjParams *p) {
         p->counter_value<=VJ_TEST_FIRST+VJ_TEST_LIMIT-1+(p->allocation_left==0) &&
         (p->allocation_left!=VJ_TEST_LIMIT || p->counter_value==VJ_TEST_FIRST);
 }
+/* Completion evidence only. Never consume this as ready/selected, clear a
+   fault, or normalize the actual status sent to the caller. MSF_FAULT=4,
+   MSF_ONLINE=2. ActiveErrorType is not the displayed numeric error code. */
+static bool test_limit_verified(const VjInfo *i,const VjParams *p) {
+    if ((i->flags!=4 && i->flags!=6) || i->fault_type<=0 ||
+        (strcmp(i->fault,"PrintLimitReached") && strcmp(i->fault,"E1005")) ||
+        p->allocation_left!=0 || p->allocation_printed!=VJ_TEST_LIMIT ||
+        p->counter_value<VJ_TEST_FIRST+VJ_TEST_LIMIT-1) return false;
+    VjInfo copy=*i;
+    copy.flags&=~4u;
+    copy.fault_type=0;
+    copy.fault[0]=0;
+    return test_verified(&copy,p);
+}
 static bool test_at_start(const VjInfo *now,const VjParams *p,int product) {
     return test_verified(now,p) && p->allocation_left==VJ_TEST_LIMIT &&
         !(now->flags&0x30) && p->product==product;

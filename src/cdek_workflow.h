@@ -3,6 +3,7 @@
 #include "cdek_host.h"
 #include "cdek_test_run.h"
 
+#ifdef CDEK_ARCHIVE_REGRESSION
 /* In the two commissioning snapshots Data File Count = BatchCount + 1.
    This is a candidate cut position. Never arm on counters alone. */
 static int wf_cursor(const CdekJob *j,int count,int lag){
@@ -25,23 +26,7 @@ static int wf_update(WfTrack *r,WfAds a,int count,const char *sel,uint64_t when)
     r->last_total=a.total;r->last_count=count;r->checked=when;
     return 1;
 }
-static int wf_export(CdekJob *j,Pair *p,int n){
-    const char *d=pair_get(p,n,"letter"),*id=pair_get(p,n,"volume"),*prior=pair_get(p,n,"prior");
-    if(!d||strlen(d)!=1||*d<'D'||*d>'Z'||!wf_ascii(id,36,36,3)||!prior||
-       (strcmp(prior,"empty")&&(!wf_ascii(prior,64,64,3)||cdl_number(pair_get(p,n,"overwrite"))!=1)))
-        return wf_error("Выберите USB и подтвердите замену существующего файла.");
-    if(cdl_number(pair_get(p,n,"attempt"))!=j->attempt||!cdl_export_begin(&wf.l,j->id,j))
-        return wf_error("Выгрузка больше недоступна. Проверьте статус задания.");
-    char args[256],out[1800];
-    snprintf(args,sizeof(args),"write %c %s %s %d",*d,id,prior,j->first);
-    int ok=wf_child("usb/Export",args,out,sizeof(out),60000)&&
-        wf_json_val(out,"$.sha256",j->sha256,sizeof(j->sha256))&&wf_ascii(j->sha256,64,64,3);
-    if(!ok&&!wf.message[0])wf_error("Проверка USB не завершена. Не используйте файл.");
-    wf.drives[0]=0;
-    if(!cdl_export_end(&wf.l,j,ok,wf.message))return wf_error(wf.l.error);
-    if(ok)copy_s(wf.message,sizeof(wf.message),"100 000 строк записаны и проверены. Извлеките USB безопасно.");
-    return ok;
-}
+#endif
 static int wf_video(const char *action,WfProfile *v){
     char args[220],output[sizeof(wf.vjson)];
     if(!wf_ip(v->ip)||!wf_ascii(v->job,1,60,2))return wf_error("Задайте IPv4 и имя задания Videojet.");
@@ -73,11 +58,13 @@ static int wf_label_file(CdekLabel *label,const char *mode,char *result,int capa
     if(!f)return wf_error("Не записаны параметры этикетки.");
     int ok=fwrite(label,1,sizeof(*label),f)==sizeof(*label);
     if(fclose(f)||!ok)return wf_error("Ошибка записи этикетки.");
-    if(!strcmp(mode,"preview"))wf.labelbmp=0;
+    int preview=!strcmp(mode,"preview")||!strcmp(mode,"demopreview")||!strcmp(mode,"autopreview");
+    if(preview)wf.labelbmp=0;
     ok=wf_child("labels/Label",mode,result,capacity,30000);
-    if(ok&&!strcmp(mode,"preview"))wf.labelbmp=++wf.shown;
+    if(ok&&preview)wf.labelbmp=++wf.shown;
     return ok;
 }
+#ifdef CDEK_ARCHIVE_REGRESSION
 static int wf_issue(CdekJob *j,CdekLabel l,int repeat){
     if(!cdlb_validate(&l,wf.message,sizeof(wf.message))||!l.printer[0]||
        l.format!=j->format||l.first<j->first||l.last>j->last){
@@ -153,13 +140,13 @@ static int wf_tick(CdekJob *j,int arm,int first){
     }
     wf.poll=now_ms()+1800;return 1;
 }
-static int wf_action(Pair *p,int n,int engineer){
+#endif
+static int wf_core_action(Pair *p,int n,int engineer){
     const char *action=pair_get(p,n,"action");
     if(!action)return wf_error("Пустая команда.");
 #define IS(x) (!strcmp(action,x))
 #define PAR(x) pair_get(p,n,x)
 #define INTVAL(x) cdl_number(PAR(x))
-    if(IS("pause")){wf_stop(NULL);return 1;}
     if(IS("find")){
         int fmt,num;if(!PAR("search")||!cdl_lookup(PAR("search"),&fmt,&num))return wf_error("Нужен полный код или девять цифр.");
         copy_s(wf.search,sizeof(wf.search),PAR("search"));wf.offset=INTVAL("offset");
@@ -172,24 +159,20 @@ static int wf_action(Pair *p,int n,int engineer){
     if(!strncmp(action,"test",4))return wf_trial_action(trial,action,p,n,engineer,wf_video);
     if(trial.id)return wf_error("Сначала завершите испытание Videojet.");
     if(IS("save"))return wf_save(p,n,engineer);
-    if(IS("drives")||IS("queues")){
-        char o[32768],list[32768];
-        if(IS("drives"))wf.drives[0]=0;else wf.queues[0]=0;
-        if(!wf_child(IS("drives")?"usb/Export":"labels/Label",IS("drives")?"list":"queues",o,sizeof(o),12000)||
-           !wf_json_val(o,IS("drives")?"$.drives":"$.queues",list,IS("drives")?sizeof(wf.drives):sizeof(wf.queues)))
-            return 0;
-        if(IS("drives"))copy_s(wf.drives,sizeof(wf.drives),list);else copy_s(wf.queues,sizeof(wf.queues),list);
-        return 1;
-    }
-    if(IS("setup")||IS("import")||IS("review")||IS("backup")||IS("operator")||IS("close")||IS("open")){
+    if(IS("setup")||IS("import")||IS("review")||IS("backup")||IS("operator")||IS("close")
+#ifdef CDEK_ARCHIVE_REGRESSION
+       ||IS("open")
+#endif
+    ){
         if(!cdl_action(&wf.l,action,p,n,engineer))return wf_error(wf.l.error);
         if(IS("import")||IS("review")){if(!wf_init_tables())return 0;}
-        if(IS("open")||IS("close")||IS("import")||IS("review")){
+        if(IS("close")||IS("import")||IS("review")){
             wf.search[0]=0;wf.offset=0;wf.labelbmp=wf.bmp=0;wf.vjson[0]=0;wf.observedAt=0;
             memset(&wf.run,0,sizeof(wf.run));
         }
         return 1;
     }
+#ifdef CDEK_ARCHIVE_REGRESSION
     int f=INTVAL("format");if(f<1||f>5)return wf_error("Выберите формат.");
     WfProfile *v=&wf.profiles[f-1];
     if(IS("status")||IS("preview"))return wf_video(action,v);
@@ -202,7 +185,6 @@ static int wf_action(Pair *p,int n,int engineer){
     }
     CdekJob j={0};
     if(!cdl_active(&wf.l,&j)||j.id!=INTVAL("id")||j.format!=f)return wf_error("Обновите активное задание КП4.");
-    if(IS("export"))return wf_export(&j,p,n);
     if(IS("upload")||IS("select")){
         if(!engineer)return wf_error("Изменить задание Videojet может инженер.");
         if(strcmp(j.status,"ok"))return wf_error("Сначала выгрузите TXT.");
@@ -245,6 +227,7 @@ static int wf_action(Pair *p,int n,int engineer){
         if(!wf_label_file(&l,"check",result,sizeof(result)))return 0;
         int ok=wf_tick(&j,1,first);if(!ok)wf_stop(NULL);return ok;
     }
+#endif
     return wf_error("Неизвестная команда сценария.");
 #undef PAR
 #undef INTVAL
@@ -252,15 +235,48 @@ static int wf_action(Pair *p,int n,int engineer){
 }
 
 
+#include "cdek_auto_te.h"
+
+/* Runtime allowlist. Old clients cannot reserve an export or print a [P]
+   label in this commissioning build. Keep the existing ledger readable. */
+static int wf_action(Pair *p,int n,int engineer){
+    const char *action=pair_get(p,n,"action");
+    if(!action)return wf_error("Пустая команда.");
+    if(!strcmp(action,"pause")){
+        if(wf.run.armed)te_interrupted("Автопечать отключена. Проверьте уже переданные этикетки в очереди Windows.");
+        return 1;
+    }
+    if(wf.run.armed)return wf_error("Идёт контроль AUTO. Дождитесь окончания либо отключите автопечать.");
+    if(!strcmp(action,"queues")){
+        if(!engineer)return wf_error("Войдите как инженер.");
+        char out[32768];wf.queues[0]=0;
+        if(!wf_child("labels/Label","queues",out,sizeof(out),12000)||
+           !wf_json_val(out,"$.queues",wf.queues,sizeof(wf.queues)))return 0;
+        copy_s(wf.message,sizeof(wf.message),!strcmp(wf.queues,"[]")?
+            "Очередь TE200 не найдена. Проверьте драйвер Windows и подключение.":"Выберите очередь TE200.");
+        return 1;
+    }
+    if(!strcmp(action,"tepreview")||!strcmp(action,"techeck")||!strcmp(action,"teprint")||!strcmp(action,"teauto")){
+        WfTrial t;
+        if(!wf_trial_get(&t))return 0;
+        return te_action(action,t,p,n,engineer);
+    }
+    if(!strncmp(action,"test",4)||!strcmp(action,"find")||!strcmp(action,"save")||
+       !strcmp(action,"setup")||!strcmp(action,"operator")||!strcmp(action,"import")||
+       !strcmp(action,"review")||!strcmp(action,"backup")||!strcmp(action,"close"))
+        return wf_core_action(p,n,engineer);
+    return wf_error("Доступна только отладка AUTO. Выпуск рабочих заданий отключён.");
+}
 static void wf_publish(int done){
     char *data=malloc(sizeof(wfc.cache));Buffer b;
-    if(!data){atomic_store(&wfc.busy,0);return;}
+    if(!data){if(done)atomic_store(&wfc.busy,0);return;}
     binit(&b,data,sizeof(wfc.cache));
     bf(&b,"{\"ok\":%s,\"message\":",wf.ok?"true":"false");bj(&b,wf.message);
+    te_json(&b);
     bf(&b,",\"syncLog\":true,\"ledger\":");
     if(!wf.online)bf(&b,"null");
     else if(!cdl_json(&wf.l,&b,wf.search,wf.offset))b.failed=1;
-    bf(&b,",\"jobs\":");wf_jobs(&b);
+    bf(&b,",\"jobs\":[]");
     bf(&b,",\"test\":");if(wf.online)wf_trial_json(&b);else bf(&b,"null");
     bf(&b,",\"videoIp\":");bj(&b,wf.videoIp);
     bf(&b,",\"profiles\":[");
@@ -294,19 +310,6 @@ static void wf_worker(void){
     wf_defaults();
     if(dir&&cdl_init(&wf.l)&&wf_init_tables()){
         wf.ok=wf.online=1;
-        CdekJob j={0};
-        if(cdl_active(&wf.l,&j)){
-            sqlite3_stmt *s=cdl_stmt(&wf.l,"SELECT first FROM wf_position WHERE job=?");
-            if(s){
-                sqlite3_bind_int(s,1,j.id);
-                if(sqlite3_step(s)==SQLITE_ROW){
-                    int first=sqlite3_column_int(s,0),min=wf_minimum(&j);
-                    if(min>=j.first&&first>=min&&first<=j.last)wf.run.first=first;
-                    wf_error("После перезапуска сверьте текущий короб. Автопечать на паузе.");
-                }
-                sqlite3_finalize(s);
-            }
-        }
     }else wf_error(*wf.l.error?wf.l.error:"Недоступна база сценария СДЭК.");
     wf_publish(0);
     while(!atomic_load(&app.stop)){
@@ -316,10 +319,9 @@ static void wf_worker(void){
             else wf.ok=wf_action(wfc.p,wfc.n,wfc.engineer);
             if(!wf.message[0])copy_s(wf.message,sizeof(wf.message),wf.ok?"Выполнено":"Операция не подтверждена.");
             wf_publish(1);
-        }else if(wf.run.armed&&now_ms()>=wf.poll){
-            CdekJob j;
-            if(!cdl_active(&wf.l,&j)||j.id!=wf.run.job)wf_stop("Нет подтверждения активного задания.");
-            else if(!wf_tick(&j,0,0))wf_stop(NULL);
+        }else if(wf.run.armed&&now_ms()>=tea.next){
+            wf.ok=1;wf.message[0]=0;
+            wf.ok=te_poll();
             wf_publish(0);
         }else pause_ms(50);
     }

@@ -2,21 +2,17 @@
 #define CDEK_TSC_SPOOL_H
 #include "render.h"
 #include <winspool.h>
+#include <stddef.h>
 
 /* Enumerate local installed queues, not arbitrary remote names supplied by a
    user. Opening a printer and calling the driver may block: child only. */
 static int cdlb_supported(const PRINTER_INFO_2W *p) {
-    if(!p->pPrinterName || !p->pDriverName || !p->pPortName || !*p->pPortName ||
+    if(!p->pPrinterName || !*p->pPrinterName || *p->pPrinterName==L'\\' ||
+       !p->pPortName || !*p->pPortName || *p->pPortName==L'\\' || wcschr(p->pPortName,L',') ||
        !(p->Attributes&PRINTER_ATTRIBUTE_LOCAL) ||
-       !_wcsicmp(p->pPortName,L"FILE:") || !_wcsicmp(p->pPortName,L"PORTPROMPT:")) return 0;
-    const wchar_t *s=p->pDriverName;
-    for(;*s;s++) {
-        if(_wcsnicmp(s,L"TE",2)) continue;
-        const wchar_t *model=s+2;
-        if(*model==L'-' || *model==L' ') model++;
-        if(!wcsncmp(model,L"200",3) && !(model[3]>=L'0' && model[3]<=L'9')) return 1;
-    }
-    return 0;
+       !_wcsicmp(p->pPortName,L"FILE:") || !_wcsicmp(p->pPortName,L"PORTPROMPT:") ||
+       !_wcsicmp(p->pPortName,L"NUL:") || !_wcsicmp(p->pPortName,L"NUL")) return 0;
+    return cdlb_te200(p->pDriverName);
 }
 static PRINTER_INFO_2W *cdlb_enum(DWORD *count,char *err,size_t cap) {
     DWORD bytes=0;
@@ -84,26 +80,31 @@ static HDC cdlb_open(const wchar_t *printer,char *err,size_t cap) {
         LONG bytes=DocumentPropertiesW(NULL,h,(LPWSTR)printer,NULL,NULL,0);
         if(bytes>=(LONG)sizeof(DEVMODEW) && bytes<4*1024*1024) {
             DEVMODEW *mode=calloc(1,(size_t)bytes);
-            if(mode && DocumentPropertiesW(NULL,h,(LPWSTR)printer,mode,NULL,DM_OUT_BUFFER)==IDOK) {
+            if(mode && DocumentPropertiesW(NULL,h,(LPWSTR)printer,mode,NULL,DM_OUT_BUFFER)==IDOK &&
+               mode->dmSize>=offsetof(DEVMODEW,dmCopies)+sizeof(mode->dmCopies) &&
+               (LONG)mode->dmSize+mode->dmDriverExtra<=bytes) {
                 mode->dmFields|=DM_COPIES;
                 mode->dmCopies=1;
-                dc=CreateDCW(L"WINSPOOL",printer,NULL,mode);
+                /* Validate this job's copy count without changing printer defaults. */
+                if(DocumentPropertiesW(NULL,h,(LPWSTR)printer,mode,mode,DM_IN_BUFFER|DM_OUT_BUFFER)==IDOK &&
+                   (!(mode->dmFields&DM_COPIES) || mode->dmCopies==1))
+                    dc=CreateDCW(L"WINSPOOL",printer,NULL,mode);
             }
             free(mode);
         }
         ClosePrinter(h);
     }
-    if(!dc) cdlb_fail(err,cap,"Не удалось открыть выбранный драйвер TSC TE200.");
+    if(!dc) cdlb_fail(err,cap,"Проверьте драйвер TSC TE200 и настройку «1 копия» в Windows.");
     return dc;
 }
-static int cdlb_print(const CdekLabel *v,int submit,unsigned *id,char *err,size_t cap) {
+static int cdlb_print(const CdekLabel *v,CdlbKind kind,int submit,unsigned *id,char *err,size_t cap) {
     *id=0;
     wchar_t queue[256];
     if(!v || !cdlb_text(v->printer,sizeof(v->printer)) ||
        !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,v->printer,-1,queue,256))
         return cdlb_fail(err,cap,"Выберите очередь TE200.");
     CdlbPage page;
-    if(!cdlb_render(v,&page,err,cap)) return 0;
+    if(!cdlb_render(v,kind,&page,err,cap)) return 0;
     HDC dc=cdlb_open(queue,err,cap);
     int ok=0;
     uint32_t *rotated=NULL;
@@ -116,8 +117,8 @@ static int cdlb_print(const CdekLabel *v,int submit,unsigned *id,char *err,size_
         cdlb_fail(err,cap,"Задайте в драйвере TE200 этикетку 75 × 120 мм и 203 dpi.");
         goto done;
     }
-    if(ox<0 || oy<0 || ox>30 || oy>30 || w-ox-GetDeviceCaps(dc,HORZRES)>30 ||
-       h-oy-GetDeviceCaps(dc,VERTRES)>30) {
+    int right=w-ox-GetDeviceCaps(dc,HORZRES), bottom=h-oy-GetDeviceCaps(dc,VERTRES);
+    if(ox<0 || oy<0 || ox>30 || oy>30 || right<0 || bottom<0 || right>30 || bottom>30) {
         cdlb_fail(err,cap,"Поля печати обрезают этикетку. Проверьте смещение носителя.");
         goto done;
     }
@@ -140,7 +141,8 @@ static int cdlb_print(const CdekLabel *v,int submit,unsigned *id,char *err,size_
     if(submit!=1) { ok=1; goto done; }
     DOCINFOW doc={0};
     doc.cbSize=sizeof(doc);
-    doc.lpszDocName=L"SCADA CDEK";
+    doc.lpszDocName=kind==CDLB_AUTO?L"SCADA CDEK TEST AUTO":
+                    kind==CDLB_DEMO?L"SCADA CDEK TEST TE200":L"SCADA CDEK";
     int job=StartDocW(dc,&doc);
     if(job<=0) {
         cdlb_fail(err,cap,"Windows не приняла задание в очередь TE200.");

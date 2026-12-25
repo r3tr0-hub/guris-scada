@@ -1,9 +1,9 @@
-/* Native node test of the exact passive USB estimator used by the kiosk. */
+/* Archived 0.1.42 estimator. Not packaged in the AUTO-only kiosk. */
 'use strict';
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
-const src=fs.readFileSync(process.argv[2]||path.join(__dirname,'../ui/workflows.js'),'utf8');
+const src=fs.readFileSync(process.argv[2]||path.join(__dirname,'fixtures/usb_tracker_042.js'),'utf8');
 const body=src.split('// BEGIN CDEK SYNC TRACKER')[1]?.split('// END CDEK SYNC TRACKER')[0];
 assert(body);
 const create=new Function("'use strict';\n"+body+"\nreturn createCutTracker;")();

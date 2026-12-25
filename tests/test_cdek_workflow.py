@@ -112,8 +112,37 @@ class CdekWorkflow(unittest.TestCase):
         self.call("/api/auth/setup", {"password": self.pin})
         return self.command("setup", **STARTS)
 
-    def open(self, fmt=2, first=100000):
-        return self.command("open", format=fmt, first=first, operatorId=1)["ledger"]["active"]
+    def legacy_job(self, fmt=2, first=100000, status="ok"):
+        """Seed one old KP4 job while the disposable host is offline.
+
+        The AUTO commissioning API cannot issue production jobs. Recreate
+        their pre-upgrade state including both high-water guards. The original
+        check_pool and advance_counter triggers stay enabled throughout.
+        """
+        self.assertIn(status, ("ok", "writing"))
+        self.stop()
+        with closing(sqlite3.connect(self.home / "ledger.sqlite3")) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("ATTACH DATABASE ? AS guard", (str(self.home / "guard.sqlite3"),))
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(db.execute("SELECT initialized,review FROM meta").fetchone(), (1, 0))
+            db.execute("""
+                INSERT INTO jobs(id,line,format,operator_id,operator_name,first,last,
+                                 opened,status,attempt,exported,sha256)
+                SELECT high+1,4,?,id,name,?,?,'2026-12-24T11:00:00Z',?,1,?,?
+                FROM guard.job_seq CROSS JOIN operators WHERE id=1
+            """, (fmt, first, first + 99999, status, "2026-12-24T11:00:03Z" if status == "ok" else "",
+                  "a" * 64 if status == "ok" else ""))
+            db.execute("UPDATE meta SET revision=revision+1")
+            db.execute("UPDATE guard.job_seq SET high=(SELECT max(id) FROM main.jobs)")
+            db.execute("""UPDATE guard.floors SET revision=(SELECT revision FROM main.meta),
+                          floor=(SELECT next FROM main.formats WHERE format=slot)""")
+        restored = self.start()["ledger"]
+        self.assertFalse(restored["review"])
+        self.assertEqual(restored["next"][fmt - 1], first + 100000)
+        self.assertEqual(restored["active"]["first"], first)
+        self.call("/api/auth/login", {"password": self.pin})
+        return restored["active"]
 
     def test_passive_sync_export_without_setup_or_workflow_changes(self):
         self.call("/api/auth/setup", {"password": self.pin})
@@ -134,7 +163,7 @@ class CdekWorkflow(unittest.TestCase):
         self.assertEqual(self.wait(), before)
 
         self.command("setup", **STARTS)
-        self.open()
+        self.legacy_job()
         active = self.wait()
         again = Path(self.call(SYNC_LOG, report)["path"])
         self.assertNotEqual(path, again)
@@ -188,7 +217,7 @@ class CdekWorkflow(unittest.TestCase):
         self.stop()
         self.assertEqual(self.start()["profiles"][1], profile)
 
-    def test_reservation_replay_history_and_lookup(self):
+    def test_legacy_reservation_replay_history_and_lookup(self):
         self.initialize()
         self.command("operator", id=1, name="Смена А", active=1)
         self.call("/api/auth/operator", {})
@@ -196,22 +225,24 @@ class CdekWorkflow(unittest.TestCase):
         create = dict(action="open", rev=rev, format=2, first="000100000", operatorId=1)
         self.call(payload=create, status=202)
         self.call(payload=create, status=409)
-        ledger = self.wait(rev+1)["data"]["ledger"]
-        job = ledger["active"]
+        rejected = self.wait(rev+1)["data"]
+        self.assertFalse(rejected["ok"])
+        self.assertIsNone(rejected["ledger"]["active"])
+        self.assertEqual(rejected["ledger"]["next"][1], 100000)
+        self.call(payload=create, status=409)
+        job = self.legacy_job()
+        ledger = self.wait()["data"]["ledger"]
         self.assertEqual((job["line"], job["first"], job["last"]), (4, 100000, 199999))
         self.assertEqual(ledger["next"], [0, 200000, 100000, 0, 999900000])
-        self.call(payload=create, status=409)
         self.command("open", False, format=3, first=100000, operatorId=1)
-        for action in ("upload", "select"):
-            self.command(action, False, format=2, id=job["id"], confirmed=1)
         after = self.command("close", id=job["id"])["ledger"]
         self.assertIsNone(after["active"])
         self.assertTrue(after["history"][0]["closed"])
+        self.assertEqual(after["next"], ledger["next"])
         self.command("close", False, id=job["id"])
         self.command("open", False, format=2, first=100000, operatorId=1)
-        self.call("/api/auth/login", {"password": self.pin})
         self.command("operator", id=1, name="Смена Б", active=1)
-        another = self.open(3)
+        another = self.legacy_job(3)
         self.assertEqual(another["first"], 100000)
         for code in ("[P12]16000100000", "[P12]16000199999"):
             hits = self.command("find", search=code, offset=0)["ledger"]["history"]
@@ -220,59 +251,118 @@ class CdekWorkflow(unittest.TestCase):
         hits = self.command("find", search="000100000", offset=0)["ledger"]["history"]
         self.assertEqual([h["format"] for h in hits], [3, 2])
         self.command("close", id=another["id"])
-        self.assertEqual(self.open(first=200000)["first"], 200000)
+        blocked = self.command("open", False, format=2, first=200000, operatorId=1)
+        self.assertIsNone(blocked["ledger"]["active"])
+        self.assertEqual(blocked["ledger"]["next"][1], 200000)
 
-    def test_device_failure_retry_reboot_and_close(self):
-        self.initialize()
+    def test_auto_only_blocks_production_actions_even_with_valid_legacy_job(self):
+        state = self.initialize()
         for name in ("image", "label"):
             self.call(API + "/" + name, status=404)
-        for action in ("queues", "drives"):
-            result = self.command(action, False)
-            self.assertFalse(result[action])
-        self.command("save", **self.profile(result))
-        for action in ("status", "preview"):
-            result = self.command(action, False, format=2)
-            self.assertIsNone(result["video"])
-        job = self.open()
-        args = dict(format=2, id=job["id"])
-        for bad in ("[P13]16000100000", "000099999", "000199999"):
-            rejected = self.command("label", False, serial=bad, **args)
-            self.assertEqual(rejected["labelbmp"], 0)
-        unseen = self.command("label", False, serial="[P12]16000100000", **args)
-        self.assertIn("Windows", unseen["message"])
-        self.assertEqual(unseen["labelbmp"], 0)
-        self.assertEqual(unseen["boxes"], [])
+        self.command("save", **self.profile(state))
+        job = self.legacy_job()
+        self.assertEqual(job["status"], "ok")
+        before = self.wait()["data"]
+        args = dict(format=2, id=job["id"], confirmed=1, serial="[P12]16000100000",
+                    end="000100249", actual=250, box=1, letter="E",
+                    volume="00000000-0000-0000-0000-000000000001",
+                    prior="empty", attempt=job["attempt"])
+        for action in ("open", "drives", "export", "upload", "select", "arm", "manual",
+                       "reprint", "label", "sample", "status", "preview"):
+            with self.subTest(action=action):
+                rejected = self.command(action, False, **args)
+                # Rejection must occur in the scenario, not by failing a call
+                # to a missing Windows worker in the Linux test environment.
+                self.assertNotIn("Windows", rejected["message"])
+                for key in ("ledger", "test", "boxes", "profiles", "video", "bmp", "labelbmp"):
+                    self.assertEqual(rejected[key], before[key], key)
+                self.assertFalse(rejected["armed"])
+        self.assertFalse((self.home / "label.bin").exists())
         self.call(API + "/label", status=404)
-        attempt = dict(format=2, id=job["id"], letter="E",
-                       volume="00000000-0000-0000-0000-000000000001",
-                       prior="empty", attempt=0)
-        reject = self.command("export", False, **dict(attempt, prior="a"*64))
-        self.assertEqual(reject["ledger"]["active"]["attempt"], 0)
-        failed = self.command("export", False, **attempt)["ledger"]["active"]
+        self.command("teststatus", False, format=2, testId=0, ip="192.0.2.1")
+        self.assertEqual(self.wait()["data"]["ledger"], before["ledger"])
+        self.command("pause")
+        self.command("close", id=job["id"])
+        self.assertEqual(self.wait()["data"]["ledger"]["next"][1], 200000)
+
+    def test_interrupted_legacy_export_survives_reboot_without_retry(self):
+        self.initialize()
+        failed = self.legacy_job(status="writing")
         self.assertEqual((failed["attempt"], failed["status"]), (1, "failed"))
         self.assertTrue(failed["error"])
         self.stop(crash=True)
         restart = self.start()
         self.assertFalse(restart["armed"])
         self.assertEqual(restart["ledger"]["active"], failed)
-        stale = self.command("export", False, **attempt)
-        self.assertEqual(stale["ledger"]["active"]["attempt"], 1)
-        attempt["attempt"] = 1
-        again = self.command("export", False, **attempt)["ledger"]
-        self.assertEqual(again["active"]["attempt"], 2)
-        for field in ("id", "first", "last", "opened"):
-            self.assertEqual(again["active"][field], job[field])
-        self.assertEqual(again["next"][1], 200000)
-        self.assertEqual(len(again["history"]), 1)
-        self.command("arm", False, id=job["id"], format=2,
-                     serial="000100000", confirmed=1)
-        self.command("close", id=job["id"])
-        attempt["attempt"] = 2
-        closed = self.command("export", False, **attempt)
+        self.call("/api/auth/login", {"password": self.pin})
+        args = dict(format=2, id=failed["id"], letter="E",
+                    volume="00000000-0000-0000-0000-000000000001", prior="empty")
+        for attempt in (0, 1):
+            rejected = self.command("export", False, attempt=attempt, **args)
+            self.assertEqual(rejected["ledger"]["active"], failed)
+            self.assertEqual(rejected["ledger"]["next"][1], 200000)
+            self.assertEqual(len(rejected["ledger"]["history"]), 1)
+        self.command("close", id=failed["id"])
+        closed = self.command("export", False, attempt=1, **args)
         self.assertIsNone(closed["ledger"]["active"])
         self.assertFalse(closed["armed"])
         self.assertFalse(closed["boxes"])
-        self.assertEqual(self.open(first=200000)["first"], 200000)
+        self.assertEqual(closed["ledger"]["next"][1], 200000)
+
+    def test_teststatus_cannot_select_an_uploaded_trial(self):
+        # Use the exact state from which testselect would be allowed. Even
+        # with confirmation flags a status request may only attempt a read.
+        self.call("/api/auth/setup", {"password": self.pin})
+        self.assertFalse(self.command("queues", False)["queues"])
+        self.stop()
+        with closing(sqlite3.connect(self.home / "ledger.sqlite3")) as db, db:
+            db.execute("""
+                INSERT INTO wf_trials(format,ip,opened,state,start_serial)
+                VALUES(2,'192.0.2.1','2026-12-24T11:00:00Z','uploaded',12345)
+            """)
+        before = self.start()
+        self.call("/api/auth/login", {"password": self.pin})
+        trial = before["test"]
+        self.assertEqual(trial["state"], "uploaded")
+        self.assertEqual(trial["selectedAt"], "")
+        args = dict(testId=trial["id"], ip=trial["ip"], format=trial["format"],
+                    confirmed=1, verified=1, job=trial["job"])
+        result = self.command("teststatus", False, **args)
+        self.assertIn("Windows", result["message"])
+        self.assertIsNone(result["video"])
+        self.assertEqual(result["test"], trial)
+        self.assertEqual(result["ledger"], before["ledger"])
+        self.assertEqual(result["boxes"], [])
+        self.assertFalse(result["armed"])
+        self.stop()
+        self.assertEqual(self.start()["test"], trial)
+
+    def test_te200_rejection_and_failed_preflight_leave_no_print_intent(self):
+        # A standalone test label must be possible before production setup.
+        # On the offline Linux host the worker cannot perform its preflight.
+        initial = self.wait()["data"]
+        self.assertFalse(initial["ledger"]["initialized"])
+        self.assertEqual(initial["te"]["history"], [])
+        args = dict(format=2, testId=0, lag=7, printer="TSC TE200 (test)")
+        payload = self.home / "label.bin"
+        for action in ("tepreview", "techeck", "teprint", "teauto"):
+            self.command(action, False, confirmed=1, verified=1, **args)
+        self.call("/api/auth/setup", {"password": self.pin})
+        self.command("teprint", False, **args)
+        self.command("teprint", False, confirmed=1, **dict(args, lag=21))
+        self.command("teprint", False, confirmed=1, **dict(args, testId=321))
+        self.command("teauto", False, confirmed=1, verified=1, **args)
+        self.assertFalse(payload.exists())
+        for action in ("techeck", "teprint"):
+            result = self.command(action, False, confirmed=1, **args)
+            self.assertIn("Windows", result["message"])
+            self.assertEqual(result["te"]["history"], [])
+            self.assertFalse(result["armed"])
+            self.assertEqual(result["test"], initial["test"])
+            self.assertEqual(result["ledger"], initial["ledger"])
+            self.assertEqual(result["boxes"], [])
+        self.stop()
+        self.assertEqual(self.start()["te"]["history"], [])
 
     def test_legacy_import_keeps_line_history_and_requires_counter_review(self):
         # A standalone v3 snapshot may be older than the companion control file.
@@ -314,13 +404,13 @@ class CdekWorkflow(unittest.TestCase):
         self.assertTrue(ledger["history"][0]["closed"])
         self.assertFalse(ledger["operators"][1]["active"])
         self.command("import", False)
-        self.assertEqual(self.open(first=300000)["id"], 10)
+        self.assertEqual(self.legacy_job(first=300000)["id"], 10)
         hit = self.command("find", search="[P12]16000000000", offset=0)["ledger"]["history"]
         self.assertEqual([(h["line"], h["operator"]) for h in hit], [(3, "Ранее")])
 
     def test_backup_restore_review_and_last_pool(self):
         self.initialize()
-        issued = self.open()
+        issued = self.legacy_job()
         backup = self.command("backup")["ledger"]
         self.assertFalse(backup["review"])
         path = self.root / backup["lastBackup"]
@@ -329,7 +419,7 @@ class CdekWorkflow(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
             self.assertEqual(db.execute("SELECT review FROM meta").fetchone(), (1,))
         self.command("close", id=issued["id"])
-        newer = self.open(first=200000)
+        newer = self.legacy_job(first=200000)
         self.stop()
         shutil.copyfile(path, self.home / "ledger.sqlite3")
         recovered = self.start()["ledger"]
@@ -342,7 +432,7 @@ class CdekWorkflow(unittest.TestCase):
         reviewed = self.command("review", **dict(STARTS, a2=300000))["ledger"]
         self.assertFalse(reviewed["review"])
         self.assertTrue(reviewed["history"][0]["closed"])
-        last = self.open(5, 999900000)
+        last = self.legacy_job(5, 999900000)
         self.assertGreater(last["id"], newer["id"])
         self.assertEqual(last["last"], 999999999)
         self.command("close", id=last["id"])

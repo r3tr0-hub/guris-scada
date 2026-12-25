@@ -49,10 +49,12 @@ static int wf_test_name(const char *s){
 static int wf_error(const char *msg){
     wf.ok=0;copy_s(wf.message,sizeof(wf.message),msg);return 0;
 }
+#ifdef CDEK_ARCHIVE_REGRESSION
 static void wf_stop(const char *why){
     wf.run.armed=0;
     if(why)wf_error(why);
 }
+#endif
 static int wf_ascii(const char *x,int min,int max,int kind){
     if(!x||(int)strlen(x)<min||(int)strlen(x)>max)return 0;
     for(;*x;x++){
@@ -184,24 +186,6 @@ static void wf_site(void){
             cdl_exec(&wf.l,"UPDATE operators SET name=%Q WHERE id=%d AND name='Оператор %d' AND length(%Q)<=48",value,k+1,k+1,value);
     }
 }
-static void wf_jobs(Buffer *b){
-    bf(b,"[");
-#ifdef _WIN32
-    WIN32_FIND_DATAW f;
-    HANDLE h=FindFirstFileW(L"local/cdek/jobs/*.ciff",&f);int n=0;
-    if(h!=INVALID_HANDLE_VALUE){
-        do{
-            if(f.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))continue;
-            char name[72];
-            if(!WideCharToMultiByte(CP_UTF8,0,f.cFileName,-1,name,sizeof(name),NULL,NULL))continue;
-            char *dot=strrchr(name,'.');if(!dot)continue;*dot=0;
-            if(wf_ascii(name,1,60,2)&&!wf_test_name(name)){if(n++)bf(b,",");bj(b,name);}
-        }while(n<100&&FindNextFileW(h,&f));
-        FindClose(h);
-    }
-#endif
-    bf(b,"]");
-}
 static int wf_trial_init(void){
     if(!cdl_exec(&wf.l,
         "CREATE TABLE IF NOT EXISTS wf_trials("
@@ -221,6 +205,12 @@ static int wf_init_tables(void){
     if(!wf_trial_init())return 0;
     wf_defaults();wf_site();
     if(!cdl_exec(&wf.l,
+        "CREATE TABLE IF NOT EXISTS wf_test_labels(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "trial INTEGER NOT NULL,format INTEGER NOT NULL,printer TEXT NOT NULL,created TEXT NOT NULL,"
+        "state TEXT NOT NULL,lag INTEGER NOT NULL,spool INTEGER NOT NULL DEFAULT 0) STRICT;"
+        "CREATE UNIQUE INDEX IF NOT EXISTS wf_one_test_label ON wf_test_labels(trial) WHERE trial>0;"
+        "UPDATE wf_test_labels SET state='unknown' WHERE state='sending';"
+        "UPDATE wf_test_labels SET state='interrupted' WHERE state='watching';"
         "CREATE TABLE IF NOT EXISTS wf_profiles(format INTEGER PRIMARY KEY,config TEXT NOT NULL);"
         "CREATE TABLE IF NOT EXISTS wf_boxes(id INTEGER PRIMARY KEY,job INTEGER NOT NULL,"
         "first INTEGER NOT NULL,last INTEGER NOT NULL,created TEXT NOT NULL,body BLOB NOT NULL,"

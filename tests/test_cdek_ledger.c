@@ -1,3 +1,4 @@
+#define CDEK_ARCHIVE_REGRESSION 1
 /* SQLite integration tests. Only disposable directories, no hardware or real
  * operators, no access to the SCADA installation's ledger. */
 #include "../src/platform.h"

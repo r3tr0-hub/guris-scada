@@ -1,3 +1,4 @@
+#define CDEK_ARCHIVE_REGRESSION 1
 /* Offline test of the KP4 correlation rules. No printer connection, no PLC I/O. */
 #include "../src/app.h"
 #include "../src/http.h"

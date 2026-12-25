@@ -1,3 +1,4 @@
+#define CDEK_ARCHIVE_REGRESSION 1
 /* Script the two child-process replies; exercise the real database, scheduling
  * and print-intent path. There is deliberately no emulator in the shipping host. */
 #include "../src/app.h"
@@ -27,7 +28,8 @@ static int fake_device(const char *exe,const char *action,char *dst,size_t cap,u
 #undef wf_child
 static int action(const char *body){
     Pair p[24];int n=json_pairs(body,p,24);assert(n>0);
-    return wf_action(p,n,1);
+    /* Regression coverage for archived box data, outside the AUTO endpoint. */
+    return wf_core_action(p,n,1);
 }
 static void snapshot(int n){
     cursor=n;app.fields[F_TOTAL]=(Reading){.value=n+500,.quality=1,.observed=now_ms()};

@@ -1,3 +1,4 @@
+#define CDEK_ARCHIVE_REGRESSION 1
 /* Host-level tests. Replace the OS process boundary with scripted replies.
    Use actual SQLite files, all workflow gates and the production parser. */
 #include "../src/app.h"
@@ -218,7 +219,10 @@ int main(int argc,char **argv){
     assert(cdl_test(&wf.l,"SELECT next=100000 FROM formats WHERE format=2"));
     assert(cdl_test(&wf.l,"SELECT count(*)=0 FROM wf_boxes"));
     assert(cdl_test(&wf.l,"SELECT count(*)=0 FROM jobs"));
-    assert(action("{\"action\":\"open\",\"format\":2,\"operatorId\":1,\"first\":100000}",1));
+    assert(!action("{\"action\":\"open\",\"format\":2,\"operatorId\":1,\"first\":100000}",1));
+    /* Simulate an existing pre-upgrade reservation. */
+    Pair old_job[4];int np=json_pairs("{\"action\":\"open\",\"format\":2,\"operatorId\":1,\"first\":100000}",old_job,4);
+    assert(np==4&&cdl_action(&wf.l,"open",old_job,np,1));
     stopped();assert(!DO("upload",0)&&uploads==9&&selections==8);
     CdekJob j={0};assert(cdl_active(&wf.l,&j)&&j.first==100000&&j.last==199999);
     cdl_shutdown(&wf.l);

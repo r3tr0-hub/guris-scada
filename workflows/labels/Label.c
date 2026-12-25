@@ -9,18 +9,20 @@ int main(int argc,char **argv) {
     Buffer q,r;
     binit(&q,queues,sizeof(queues));
     unsigned id=0;
+    CdlbKind kind=CDLB_PRODUCT;
+    CdlbOp op=argc==2?cdlb_parse(argv[1],&kind):CDLB_INVALID;
     int ok=0;
     if(argc==2 && !strcmp(argv[1],"queues")) {
         ok=cdlb_queues(&q,err,sizeof(err));
-    } else if(argc==2 && (!strcmp(argv[1],"preview") || !strcmp(argv[1],"check") || !strcmp(argv[1],"print"))) {
+    } else if(op!=CDLB_INVALID) {
         CdekLabel v;
         FILE *f=_wfopen(L"local/cdek/label.bin",L"rb");
         int exact=f && fread(&v,1,sizeof(v),f)==sizeof(v) && fgetc(f)==EOF && !ferror(f);
         if(f) fclose(f);
         if(!exact) cdlb_fail(err,sizeof(err),"Файл параметров этикетки отсутствует или повреждён.");
-        else if(!strcmp(argv[1],"preview"))
-            ok=cdlb_preview(&v,"local/cdek/label.bmp",err,sizeof(err));
-        else ok=cdlb_print(&v,!strcmp(argv[1],"print"),&id,err,sizeof(err));
+        else if(op==CDLB_PREVIEW)
+            ok=cdlb_preview(&v,kind,"local/cdek/label.bmp",err,sizeof(err));
+        else ok=cdlb_print(&v,kind,op==CDLB_PRINT,&id,err,sizeof(err));
     } else cdlb_fail(err,sizeof(err),"Неизвестная команда печати.");
     binit(&r,reply,sizeof(reply));
     bf(&r,"{\"ok\":%s,\"queues\":%s,\"spoolId\":%u,\"error\":",

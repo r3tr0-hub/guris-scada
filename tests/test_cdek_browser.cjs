@@ -1,82 +1,106 @@
-/* tests/run_browser.py supplies a disposable local ledger and loopback PLC. */
+/* tests/run_browser.py supplies a disposable local ledger and loopback PLC.
+   Native setup, lookup and rejection of the old reservation API. Inject only
+   the sample history rows into GET, never issue real [P] jobs for this test.
+   test_cdek_workflow.py tests the underlying lookup with real SQLite rows. */
 'use strict';
-const assert=require('node:assert/strict'),{chromium}=require('playwright');
+const assert=require('node:assert/strict');
+const {chromium}=require('playwright');
 const [url,token]=process.argv.slice(2);
-// Top-down monochrome BMP in the same resolution as the 75 × 120 mm label.
-const bmp=Buffer.alloc(62+120*600);
-bmp.write('BM');bmp.writeUInt32LE(bmp.length,2);bmp.writeUInt32LE(62,10);
-bmp.writeUInt32LE(40,14);bmp.writeInt32LE(960,18);bmp.writeInt32LE(-600,22);
-bmp.writeUInt16LE(1,26);bmp.writeUInt16LE(1,28);bmp.fill(255,58,61);
-bmp[62]=0x80; // one white pixel at top left on black
+const base=new URL(url).origin,headers={'X-SCADA-Token':token};
+const sample='[P12]16000101234';
+const rows=[{id:71,format:2,line:4,operator:'Смена А'},{id:52,format:3,line:3,operator:'Смена Б'}]
+ .map(job=>({...job,first:100000,last:199999,opened:'2026-01-03T06:00:00Z',closed:'2026-01-04T06:00:00Z'}));
+
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.SCADA_BROWSER,headless:true,args:['--disable-gpu']});
  try{
-  const page=await browser.newPage({viewport:{width:1024,height:600},hasTouch:true}),errors=[],writes=[];
+  const page=await browser.newPage({viewport:{width:1024,height:600},hasTouch:true});
+  page.setDefaultTimeout(7500);
+  const errors=[],writes=[],actions=[];
   page.on('pageerror',e=>errors.push(String(e)));
-  page.on('request',r=>{if(r.method()==='POST'&&/\/api\/(write|command|counter-reset)$/.test(r.url()))writes.push(r.url());});
-  const base=new URL(url).origin;
-  // Keep the real ledger and all commands. Stub only the two Windows-only previews.
-  await page.route('**/api/cdek',async route=>{
-   if(route.request().method()!=='GET')return route.continue();
-   const response=await route.fetch(),json=await response.json();
-   if(json.data)Object.assign(json.data,{format:2,videoIp:json.data.profiles[1].ip,video:{job:'CDEK_code128'},bmp:1,labelbmp:1});
-   await route.fulfill({response,json});
+  const setup=await page.request.post(base+'/api/auth/setup',{headers,data:{password:String(Math.floor(Math.random()*800000)+100000)}});
+  assert.equal(setup.status(),200);
+  const get=async()=>await (await page.request.get(base+'/api/cdek',{headers})).json();
+  await page.route('**/api/**',async route=>{
+   const r=route.request(),path=new URL(r.url()).pathname;
+   if(path==='/api/cdek'&&r.headers()['x-scada-token']===token){
+    if(r.method()==='GET'){
+     const response=await route.fetch(),json=await response.json();
+     if(json.data?.ledger?.initialized){
+      const search=json.data.search;
+      json.data.ledger.history=search===sample?[rows[0]]:search==='000101234'||!search?rows:[];
+     }
+     return route.fulfill({response,json});
+    }
+    const body=r.postDataJSON();
+    actions.push(body);
+    if(['setup','find'].includes(body.action))return route.continue();
+   }
+   if(r.method()==='GET'||['/api/ui-ready','/api/ui-lifecycle'].includes(path))return route.continue();
+   writes.push([path,r.postData()]);return route.abort();
   });
-  await page.route(/\/api\/cdek\/(label|image)$/,route=>{
-   const allowed=route.request().headers()['x-scada-token']===token;
-   return route.fulfill({status:allowed?200:403,contentType:'image/bmp',body:allowed?bmp:''});
-  });
-  const r=await page.request.post(base+'/api/auth/setup',{headers:{'X-SCADA-Token':token},data:{password:String(Math.floor(Math.random()*800000)+100000)}});
-  assert.equal(r.status(),200);
   const scope=page.locator('.wf-cdek');
-  const get=k=>scope.locator('[name="'+k+'"]');
-  const click=k=>scope.locator('[data-wf="'+k+'"]').first().click();
-  const confirm=()=>click('confirm');
-  async function checkPreview(pic){
-   const selector='.wf-cdek .wf-preview canvas[data-pic="'+pic+'"]';
-   await page.waitForFunction(s=>{
-    const c=document.querySelector(s);
-    return c?.width===960&&c.height===600&&
-     [...c.getContext('2d').getImageData(0,0,2,1).data].join()=== '255,255,255,255,0,0,0,255';
-   },selector,{timeout:5000});
-   const preview=scope.locator('.wf-preview'),here=page.url();
-   assert.equal(await scope.locator('img,picture,a[href]').count(),0);
-   await preview.scrollIntoViewIfNeeded();
-   assert(await preview.evaluate(w=>{
-    const c=w.querySelector('canvas'),r=c.getBoundingClientRect();
-    const target=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
-    return getComputedStyle(c).pointerEvents==='none'&&w.contains(target)&&target!==c&&
-     ['contextmenu','dragstart','selectstart'].every(name=>
-      !target.dispatchEvent(new Event(name,{bubbles:true,cancelable:true})));
-   }));
-   await preview.hover();await preview.click({button:'right'});await preview.tap();
-   assert.equal(page.url(),here);assert.equal(page.context().pages().length,1);
+  const field=k=>scope.locator('[name="'+k+'"]');
+  const button=k=>scope.locator('[data-wf="'+k+'"]').first();
+  const nav=i=>scope.locator('.wf-tabs [data-wf="go'+i+'"]').tap();
+  async function checkKiosk(){
+   assert.equal(await scope.locator('img,picture,a[href],iframe,form').count(),0);
+   assert.doesNotMatch(await scope.innerText(),/USB|флешк|записать TXT/i);
+   assert.deepEqual(await scope.locator('button[data-wf]').evaluateAll(list=>
+    list.map(x=>x.dataset.wf).filter(k=>/^(go[0178]|open|drives|export|upload|select|arm|manual|reprint|label|sample|status|preview|repeat\d+)$/.test(k))),[]);
+   assert(await scope.evaluate(s=>[s,...s.querySelectorAll('.wf-tabs,.wf-content')].every(e=>e.scrollWidth<=e.clientWidth+1)));
+   assert.equal(page.url(),url);assert.equal(page.context().pages().length,1);
   }
   await page.goto(url);
   await page.locator('.sc-nav-button[data-page="menu"]').click();
   const tile=page.locator('[data-page="workflows"]');
   assert.equal(await tile.getAttribute('data-menu-cell'),'3:5');
-  await tile.click();await page.locator('[data-page="cdek"]').click();await click('go0');
-  for(let i=1;i<=5;i++)await get('a'+i).fill(i===2?'000100000':'0');
-  assert.equal(await get('a2').inputValue(),'000100000');
-  await click('setup');await confirm();
-  await get('operatorId').selectOption('1');await click('open');
-  assert.match(await scope.locator('dialog').innerText(),/000100000–000199999/);
-  await confirm();await scope.locator('[data-wf="close"]').waitFor();
-  await click('go1');assert.equal(await get('job').inputValue(),'CDEK_code128');
-  await checkPreview('image');
-  await click('go3');await checkPreview('label');
-  await get('qty').fill('260');await get('lag').fill('8');await click('save');
-  await page.waitForFunction(()=>document.querySelector('.wf-result')?.textContent==='Выполнено');
-  await click('go2');assert.match(await scope.innerText(),/260 пакетов/);
-  assert(await scope.locator('[data-wf="arm"]').isDisabled());
-  await click('go4');await get('search').fill('[P12]16000101234');await click('find');
-  await page.waitForFunction(()=>document.querySelector('.wf-result')?.textContent==='Выполнено');
-  assert.match(await scope.locator('table').innerText(),/КП4/);
-  await click('go0');await click('close');await confirm();
-  await scope.locator('[data-wf="open"]').waitFor();
-  assert.match(await scope.innerText(),/000200000–000299999/);
+  await tile.click();await page.locator('[data-page="cdek"]').click();
+  await button('testupload').waitFor();
+  assert.match(await scope.innerText(),/CDEK_code128_AUTO/);
+  assert.match(await scope.innerText(),/\[T12\]16000012345/);
+  assert.match(await scope.innerText(),/\[T12\]16000012354/);
+  await checkKiosk();
+  await nav(3);assert(await button('teprint').isDisabled());await checkKiosk();
+  await nav(2);assert.equal(await button('teauto').count(),0);await checkKiosk();
+  await nav(5);await checkKiosk();
+  for(let i=1;i<=5;i++)await field('a'+i).fill([2,3].includes(i)?'000200000':'000000000');
+  assert.equal(await field('a2').inputValue(),'000200000');
+  await button('setup').tap();await scope.locator('dialog[open] [data-wf="confirm"]').tap();
+  await button('backup').waitFor();await checkKiosk();
+  assert.equal(await field('op1').inputValue(),'Оператор 1');
+  const before=await get();
+  assert.deepEqual(before.data.ledger.next,[0,200000,200000,0,0]);
+  assert.equal(before.data.ledger.active,null);
+  // A stale pre-AUTO client can still send a well-formed open. The native
+  // worker must refuse it without moving a single number.
+  const rejected=await page.request.post(base+'/api/cdek',{headers,
+   data:{action:'open',rev:before.rev,format:2,operatorId:1,first:'000200000'}});
+  assert.equal(rejected.status(),202);
+  await scope.locator('.wf-result.warn').filter({hasText:'AUTO'}).waitFor();
+  const after=await get();
+  assert.equal(after.rev,before.rev+1);assert.equal(after.data.ok,false);
+  assert.deepEqual(after.data.ledger,before.data.ledger);
+  await nav(4);
+  const table=scope.locator('article:has(input[name="search"]) table tbody');
+  assert.equal(await table.locator('tr').count(),2);
+  await field('search').fill(sample);await field('search').press('Enter');
+  await table.locator('tr').nth(1).waitFor({state:'detached'});
+  assert.match(await table.innerText(),/71 · КП4/);
+  assert.match(await table.innerText(),/Смена А/);
+  assert.equal((await get()).data.search,sample);
+  await field('search').fill('000101234');await button('find').tap();
+  await table.locator('tr').nth(1).waitFor();
+  assert.match(await table.innerText(),/52 · КП3/);
+  await field('search').fill('[P12]99000101234');await button('find').tap();
+  await scope.locator('.wf-result.warn').waitFor();
+  assert.equal((await get()).data.search,'000101234');
+  await button('reset').tap();
+  await page.waitForFunction(()=>document.querySelector('.wf-cdek input[name="search"]')?.value==='');
+  await checkKiosk();
+  assert.deepEqual(actions.map(v=>v.action),['setup','find','find','find','find']);
+  assert.deepEqual((await get()).data.ledger,before.data.ledger);
   assert.deepEqual(errors,[]);assert.deepEqual(writes,[]);
-  console.log('PASS CDEK menu, keyboard entry, job issuance, kiosk previews, packaging, lookup, closure, no PLC writes');
+  console.log('PASS AUTO-only kiosk, ledger settings, rejected obsolete open, history search, no PLC writes');
  }finally{await browser.close();}
 })().catch(err=>{console.error(err);process.exitCode=1;});
