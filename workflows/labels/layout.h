@@ -85,6 +85,47 @@ static int cdlb_orientation(int width, int height, int dx, int dy) {
     if(fabs(mmw-75)<=1.0 && fabs(mmh-120)<=1.0) return 2;
     return 0;
 }
+
+typedef struct {
+    int w,h,dx,dy;      /* PHYSICALWIDTH/HEIGHT and LOGPIXELSX/Y */
+    int ox,oy,pw,ph;    /* PHYSICALOFFSETX/Y and HORZRES/VERTRES */
+} CdlbCaps;
+typedef struct { int orientation,x,y,w,h; } CdlbTarget;
+
+/* GDI origin is the printable area's top left. Some drivers describe the
+   stock as the die-cut label plus two strips of exposed liner. In that case
+   the printable rectangle is already the label. Never scale to the liner or
+   subtract its offset twice. Do not treat a gap along the feed as liner. */
+static int cdlb_target(CdlbCaps g,CdlbTarget *out,char *err,size_t cap) {
+    *out=(CdlbTarget){0};
+    if(g.dx<198 || g.dx>208 || g.dy<198 || g.dy>208) {
+        snprintf(err,cap,"TE200 передал %d × %d dpi. Требуется 203 dpi.",g.dx,g.dy);
+        return 0;
+    }
+    int64_t right=(int64_t)g.w-g.ox-g.pw,bottom=(int64_t)g.h-g.oy-g.ph;
+    if(g.pw<=0 || g.ph<=0 || g.ox<0 || g.oy<0 || g.ox>30 || g.oy>30 ||
+       right<0 || bottom<0 || right>30 || bottom>30) {
+        snprintf(err,cap,"TE200 · проверьте поля. Лист %d×%d, печать %d×%d, смещение %d×%d точек.",
+                 g.w,g.h,g.pw,g.ph,g.ox,g.oy);
+        return 0;
+    }
+    int paper=cdlb_orientation(g.w,g.h,g.dx,g.dy);
+    if(paper) {
+        /* Physical label with nonprintable edges inside the quiet zone. */
+        *out=(CdlbTarget){paper,-g.ox,-g.oy,g.w,g.h};
+        return 1;
+    }
+    int face=cdlb_orientation(g.pw,g.ph,g.dx,g.dy);
+    if((face==2 && g.h==g.ph && g.ox>0 && right>0 && llabs(right-g.ox)<=1) ||
+       (face==1 && g.w==g.pw && g.oy>0 && bottom>0 && llabs(bottom-g.oy)<=1)) {
+        *out=(CdlbTarget){face,0,0,g.pw,g.ph};
+        return 1;
+    }
+    snprintf(err,cap,"TE200 · нужна этикетка 75×120 мм. Лист %d×%d, печать %d×%d точек, %d×%d dpi.",
+             g.w,g.h,g.pw,g.ph,g.dx,g.dy);
+    return 0;
+}
+
 static void cdlb_rotate(const uint32_t *source, uint32_t *dest, int w, int h) {
     for(int y=0;y<h;y++)
         for(int x=0;x<w;x++) dest[x*h+h-1-y]=source[y*w+x];

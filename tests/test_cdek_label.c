@@ -71,6 +71,45 @@ static void check_commands(void) {
     assert(!cdlb_te200(NULL) && !cdlb_te200(L"TE20") && !cdlb_te200(L"TE2000"));
     assert(!cdlb_te200(L"TSC TE210") && !cdlb_te200(L"otherTE200") && !cdlb_te200(L"TE200X"));
 }
+static void check_media(void) {
+    char err[512]={0};
+    CdlbTarget t;
+    /* KP4, TE200, Seagull 12.9: 75 mm die cut with an extra 10 dots
+       of liner on each side. Draw at the printable origin, pixel for pixel. */
+    CdlbCaps kp4={620,960,203,203,10,0,600,960};
+    assert(!cdlb_orientation(kp4.w,kp4.h,kp4.dx,kp4.dy));
+    assert(cdlb_target(kp4,&t,err,sizeof(err)));
+    assert(t.orientation==2 && !t.x && !t.y && t.w==600 && t.h==960);
+    assert(cdlb_target((CdlbCaps){960,620,203,203,0,10,960,600},&t,err,sizeof(err)));
+    assert(t.orientation==1 && !t.x && !t.y && t.w==960 && t.h==600);
+    assert(cdlb_target((CdlbCaps){621,960,203,203,10,0,600,960},&t,err,sizeof(err)));
+    assert(t.orientation==2 && !t.x && !t.y && t.w==600 && t.h==960);
+    /* Existing stock profiles and physical page with hardware margins. */
+    assert(cdlb_target((CdlbCaps){600,960,203,203,10,0,580,960},&t,err,sizeof(err)));
+    assert(t.orientation==2 && t.x==-10 && !t.y && t.w==600 && t.h==960);
+    assert(cdlb_target((CdlbCaps){960,600,203,203,0,0,960,600},&t,err,sizeof(err)));
+    assert(t.orientation==1 && !t.x && !t.y && t.w==960 && t.h==600);
+    const CdlbCaps bad[]={
+        {832,1218,203,203,10,0,812,1218}, /* actual machine-wide default */
+        {620,960,203,203,0,0,620,960},    /* no corroborating margins */
+        {620,960,203,203,0,0,600,960},
+        {620,960,203,203,8,0,600,960},
+        {620,984,203,203,10,12,600,960},  /* extra feed, not liner */
+        {984,620,203,203,12,10,960,600},
+        {662,960,203,203,31,0,600,960},
+        {620,960,300,203,10,0,600,960},
+        {620,960,203,0,10,0,600,960},
+        {600,960,203,203,0,0,601,960},
+        {600,960,203,203,-1,0,600,960},
+        {600,960,203,203,0,0,0,960},
+        {INT32_MIN,INT32_MAX,203,203,INT32_MAX,0,INT32_MAX,960}
+    };
+    for(size_t i=0;i<sizeof(bad)/sizeof(*bad);i++){
+        err[0]=0;
+        assert(!cdlb_target(bad[i],&t,err,sizeof(err)) && *err);
+        assert(!t.orientation && !t.w && !t.h);
+    }
+}
 static void check_rotation(void) {
     const uint32_t src[]={1,2,3,4,5,6};
     const uint32_t clockwise[]={4,1,5,2,6,3};
@@ -139,6 +178,7 @@ int main(int argc,char **argv) {
     CHECK_REJECT(strcpy(bad.title,"label\033command"));
     CHECK_REJECT(memset(bad.inspector,'x',sizeof(bad.inspector)));
 #undef CHECK_REJECT
+    check_media();
     check_rotation();
     puts("TSC TE200: AUTO and sample labels, commands, model, UTF-8 fields, dates, limits, media, rotation OK");
     return 0;

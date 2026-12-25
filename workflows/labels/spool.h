@@ -109,23 +109,16 @@ static int cdlb_print(const CdekLabel *v,CdlbKind kind,int submit,unsigned *id,c
     int ok=0;
     uint32_t *rotated=NULL;
     if(!dc) goto done;
-    int w=GetDeviceCaps(dc,PHYSICALWIDTH),h=GetDeviceCaps(dc,PHYSICALHEIGHT);
-    int dx=GetDeviceCaps(dc,LOGPIXELSX),dy=GetDeviceCaps(dc,LOGPIXELSY);
-    int ox=GetDeviceCaps(dc,PHYSICALOFFSETX),oy=GetDeviceCaps(dc,PHYSICALOFFSETY);
-    int orientation=cdlb_orientation(w,h,dx,dy);
-    if(!orientation) {
-        cdlb_fail(err,cap,"Задайте в драйвере TE200 этикетку 75 × 120 мм и 203 dpi.");
-        goto done;
-    }
-    int right=w-ox-GetDeviceCaps(dc,HORZRES), bottom=h-oy-GetDeviceCaps(dc,VERTRES);
-    if(ox<0 || oy<0 || ox>30 || oy>30 || right<0 || bottom<0 || right>30 || bottom>30) {
-        cdlb_fail(err,cap,"Поля печати обрезают этикетку. Проверьте смещение носителя.");
-        goto done;
-    }
+    CdlbCaps caps={GetDeviceCaps(dc,PHYSICALWIDTH),GetDeviceCaps(dc,PHYSICALHEIGHT),
+                   GetDeviceCaps(dc,LOGPIXELSX),GetDeviceCaps(dc,LOGPIXELSY),
+                   GetDeviceCaps(dc,PHYSICALOFFSETX),GetDeviceCaps(dc,PHYSICALOFFSETY),
+                   GetDeviceCaps(dc,HORZRES),GetDeviceCaps(dc,VERTRES)};
+    CdlbTarget target;
+    if(!cdlb_target(caps,&target,err,cap)) goto done;
     int rw=CDLB_W,rh=CDLB_H;
     BITMAPINFO info=page.info;
     uint32_t *dots=page.pixels;
-    if(orientation==2) {
+    if(target.orientation==2) {
         rotated=malloc(info.bmiHeader.biSizeImage);
         if(!rotated) {
             cdlb_fail(err,cap,"Не хватает памяти для поворота этикетки.");
@@ -152,7 +145,7 @@ static int cdlb_print(const CdekLabel *v,CdlbKind kind,int submit,unsigned *id,c
     int started=StartPage(dc)>0;
     int lines=0;
     if(started && SetStretchBltMode(dc,COLORONCOLOR))
-        lines=StretchDIBits(dc,-ox,-oy,w,h,0,0,rw,rh,dots,&info,DIB_RGB_COLORS,SRCCOPY);
+        lines=StretchDIBits(dc,target.x,target.y,target.w,target.h,0,0,rw,rh,dots,&info,DIB_RGB_COLORS,SRCCOPY);
     if(!started || lines<=0 || EndPage(dc)<=0) {
         AbortDoc(dc);
     } else if(EndDoc(dc)>0) {
